@@ -1,0 +1,6 @@
+{
+  "name": "Al-Ameen Comprehensive High School",
+  "description": "Official school website and integrated academic management system for Al-Ameen Comprehensive High School, Agbogangan Area, Oyo, Oyo State, Nigeria.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
