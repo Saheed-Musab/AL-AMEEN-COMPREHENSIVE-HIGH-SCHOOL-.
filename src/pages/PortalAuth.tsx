@@ -1,19 +1,46 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, CheckCircle2, KeyRound, Lock, ShieldCheck, UserPlus } from 'lucide-react';
-import { apiRequest, setInMemoryToken } from '../lib/api';
+import { ApiError, apiRequest, setInMemoryToken } from '../lib/api';
 import type { AuthUser } from '../types/school';
 import { SchoolCrest } from '../components/SchoolCrest';
 
 interface PortalAuthProps {
   initialHint?: 'student' | 'staff';
+  initialNotice?: string;
   onBackToSite: () => void;
   onAuthenticated: (user: AuthUser) => void;
+  onBootstrapAlreadyCompleted?: () => void;
+}
+
+function isBootstrapAlreadyCompletedError(err: unknown): boolean {
+  if (err instanceof ApiError) {
+    if (err.details?.bootstrapCompleted === true) return true;
+    if (err.details?.code === 'BOOTSTRAP_ALREADY_COMPLETED') return true;
+    if (err.details?.code === 'BOOTSTRAP_SIGNIN_FAILED') return true;
+    const lower = err.message.toLowerCase();
+    return (
+      lower.includes('already been configured') ||
+      lower.includes('already completed') ||
+      lower.includes('bootstrap lock is not active')
+    );
+  }
+  if (err instanceof Error) {
+    const lower = err.message.toLowerCase();
+    return (
+      lower.includes('already been configured') ||
+      lower.includes('already completed') ||
+      lower.includes('bootstrap lock is not active')
+    );
+  }
+  return false;
 }
 
 export const PortalAuth: React.FC<PortalAuthProps> = ({
   initialHint,
+  initialNotice = '',
   onBackToSite,
   onAuthenticated,
+  onBootstrapAlreadyCompleted,
 }) => {
   const [mode, setMode] = useState<'login' | 'teacher_register'>('login');
   const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
@@ -39,19 +66,61 @@ export const PortalAuth: React.FC<PortalAuthProps> = ({
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [successMsg, setSuccessMsg] = useState('');
+  const [successMsg, setSuccessMsg] = useState(initialNotice);
+  const onBootstrapAlreadyCompletedRef = useRef(onBootstrapAlreadyCompleted);
+  onBootstrapAlreadyCompletedRef.current = onBootstrapAlreadyCompleted;
 
   useEffect(() => {
-    apiRequest<{ needsAdminSetup: boolean; requiresBootstrapPasscode: boolean }>('/api/auth/status')
-      .then((res) => {
-        setNeedsAdminSetup(res.needsAdminSetup);
-        setRequiresPasscode(res.requiresBootstrapPasscode);
-      })
-      .catch((err) => {
-        setError(err instanceof Error ? err.message : 'Unable to check portal configuration status.');
-      })
-      .finally(() => setCheckingStatus(false));
+    if (initialNotice) {
+      setSuccessMsg(initialNotice);
+    }
+  }, [initialNotice]);
+
+  const checkPortalStatus = useCallback(async (): Promise<{
+    needsAdminSetup: boolean;
+    requiresBootstrapPasscode: boolean;
+    bootstrapCompleted?: boolean;
+  } | null> => {
+    try {
+      const res = await apiRequest<{
+        needsAdminSetup: boolean;
+        requiresBootstrapPasscode: boolean;
+        bootstrapCompleted?: boolean;
+      }>('/api/auth/status');
+      const setupOpen = Boolean(res.needsAdminSetup && !res.bootstrapCompleted);
+      setNeedsAdminSetup(setupOpen);
+      setRequiresPasscode(Boolean(res.requiresBootstrapPasscode));
+      if (!setupOpen) {
+        onBootstrapAlreadyCompletedRef.current?.();
+      }
+      return res;
+    } catch (err) {
+      setNeedsAdminSetup(false);
+      setError(err instanceof Error ? err.message : 'Unable to check portal configuration status.');
+      return null;
+    } finally {
+      setCheckingStatus(false);
+    }
   }, []);
+
+  useEffect(() => {
+    void checkPortalStatus();
+  }, [checkPortalStatus]);
+
+  const switchToLogin = (prefillEmail?: string, notice?: string) => {
+    setNeedsAdminSetup(false);
+    setMode('login');
+    setError('');
+    if (prefillEmail) {
+      setIdentifier(prefillEmail.trim().toLowerCase());
+    }
+    setAdminPassword('');
+    setBootstrapPasscode('');
+    if (notice) {
+      setSuccessMsg(notice);
+    }
+    onBootstrapAlreadyCompletedRef.current?.();
+  };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -61,12 +130,13 @@ export const PortalAuth: React.FC<PortalAuthProps> = ({
     try {
       const res = await apiRequest<{ token: string; user: AuthUser }>('/api/auth/login', {
         method: 'POST',
-        body: JSON.stringify({ identifier, password }),
+        body: JSON.stringify({ identifier: identifier.trim(), password }),
       });
       setInMemoryToken(res.token);
+      setPassword('');
       onAuthenticated(res.user);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Sign-in failed.');
+      setError(err instanceof Error ? err.message : 'Sign-in failed. Please check your credentials and try again.');
     } finally {
       setLoading(false);
     }
@@ -102,6 +172,7 @@ export const PortalAuth: React.FC<PortalAuthProps> = ({
   const handleBootstrapAdmin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setSuccessMsg('');
     setLoading(true);
     try {
       const res = await apiRequest<{ token: string; user: AuthUser }>('/api/auth/bootstrap-admin', {
@@ -115,8 +186,30 @@ export const PortalAuth: React.FC<PortalAuthProps> = ({
         }),
       });
       setInMemoryToken(res.token);
+      onBootstrapAlreadyCompleted?.();
       onAuthenticated(res.user);
     } catch (err) {
+      if (isBootstrapAlreadyCompletedError(err)) {
+        const isSignInFollowup =
+          err instanceof ApiError && err.details?.code === 'BOOTSTRAP_SIGNIN_FAILED';
+        switchToLogin(
+          adminEmail,
+          isSignInFollowup
+            ? 'Your administrator account was created, but automatic sign-in did not complete. Please sign in below using your email and password.'
+            : 'Initial administrator has already been configured. Please sign in below using your administrator email and password.'
+        );
+        return;
+      }
+
+      const latest = await checkPortalStatus();
+      if (latest && (!latest.needsAdminSetup || latest.bootstrapCompleted)) {
+        switchToLogin(
+          adminEmail,
+          'Initial administrator has already been configured. Please sign in below using your administrator email and password.'
+        );
+        return;
+      }
+
       setError(err instanceof Error ? err.message : 'Initial setup failed.');
     } finally {
       setLoading(false);
@@ -174,13 +267,14 @@ export const PortalAuth: React.FC<PortalAuthProps> = ({
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-700">Official Email</label>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">Email Address</label>
                 <input
                   type="email"
                   required
+                  autoComplete="email"
                   value={adminEmail}
                   onChange={(e) => setAdminEmail(e.target.value)}
-                  placeholder="admin@alameenoyo.edu.ng"
+                  placeholder="name@example.com"
                   className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm focus:border-emerald-800 focus:outline-none"
                 />
               </div>
@@ -200,6 +294,7 @@ export const PortalAuth: React.FC<PortalAuthProps> = ({
                   type="password"
                   required
                   minLength={8}
+                  autoComplete="new-password"
                   value={adminPassword}
                   onChange={(e) => setAdminPassword(e.target.value)}
                   placeholder="Create a strong password"
@@ -227,6 +322,14 @@ export const PortalAuth: React.FC<PortalAuthProps> = ({
               >
                 <KeyRound className="h-4 w-4" />
                 <span>{loading ? 'Provisioning...' : 'Claim Administrator Account'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => switchToLogin(adminEmail)}
+                className="w-full pt-1 text-center text-xs font-medium text-emerald-800 hover:text-emerald-950 hover:underline"
+              >
+                Already configured? Sign In to Portal
               </button>
             </form>
           ) : (
@@ -279,6 +382,7 @@ export const PortalAuth: React.FC<PortalAuthProps> = ({
                     <input
                       type="text"
                       required
+                      autoComplete="username"
                       value={identifier}
                       onChange={(e) => setIdentifier(e.target.value)}
                       placeholder={
@@ -292,6 +396,7 @@ export const PortalAuth: React.FC<PortalAuthProps> = ({
                     <input
                       type="password"
                       required
+                      autoComplete="current-password"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder="Enter your password"
@@ -331,9 +436,10 @@ export const PortalAuth: React.FC<PortalAuthProps> = ({
                     <input
                       type="email"
                       required
+                      autoComplete="email"
                       value={tEmail}
                       onChange={(e) => setTEmail(e.target.value)}
-                      placeholder="teacher@example.com"
+                      placeholder="name@example.com"
                       className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm focus:border-emerald-800 focus:outline-none"
                     />
                   </div>
@@ -354,6 +460,7 @@ export const PortalAuth: React.FC<PortalAuthProps> = ({
                       type="password"
                       required
                       minLength={8}
+                      autoComplete="new-password"
                       value={tPassword}
                       onChange={(e) => setTPassword(e.target.value)}
                       placeholder="Minimum 8 characters"

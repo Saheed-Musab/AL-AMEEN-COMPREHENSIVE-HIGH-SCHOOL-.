@@ -22,7 +22,12 @@ export interface SchoolStore {
   }): Promise<{ id: string; message: string }>;
 
   // Auth
-  getAuthStatus(): Promise<{ needsAdminSetup: boolean; requiresBootstrapPasscode: boolean; mode: 'supabase' | 'sqlite' }>;
+  getAuthStatus(): Promise<{
+    needsAdminSetup: boolean;
+    requiresBootstrapPasscode: boolean;
+    bootstrapCompleted?: boolean;
+    mode: 'supabase' | 'sqlite';
+  }>;
   bootstrapAdmin(payload: {
     full_name?: string;
     email?: string;

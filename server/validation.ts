@@ -102,6 +102,41 @@ export function escapePostgrestLike(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
 }
 
+/**
+ * Normalizes an email address for consistent lookup and storage without restricting providers or domains.
+ */
+export function normalizeEmail(raw: unknown): string {
+  return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+}
+
+/**
+ * Validates standard email syntax for any legitimate provider or custom domain (linear-time, ReDoS-safe).
+ */
+export function isValidEmailAddress(email: string): boolean {
+  const value = email.trim();
+  if (!value || value.length > 254 || /\s/.test(value)) return false;
+
+  const atIdx = value.indexOf('@');
+  if (atIdx <= 0 || atIdx !== value.lastIndexOf('@')) return false;
+
+  const local = value.slice(0, atIdx);
+  const domain = value.slice(atIdx + 1);
+  if (local.length > 64 || domain.length > 253) return false;
+  if (local.startsWith('.') || local.endsWith('.') || local.includes('..')) return false;
+  if (!/^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+$/.test(local)) return false;
+
+  const labels = domain.split('.');
+  if (labels.length < 2) return false;
+  for (const label of labels) {
+    if (!label || label.length > 63) return false;
+    if (label.startsWith('-') || label.endsWith('-')) return false;
+    if (!/^[A-Za-z0-9-]+$/.test(label)) return false;
+  }
+
+  const tld = labels[labels.length - 1];
+  return /^[A-Za-z]{2,}$/.test(tld);
+}
+
 export function validateSubjectInput(rawCode: unknown, rawName: unknown): ValidatedSubjectInput {
   const code = typeof rawCode === 'string' ? rawCode.trim().toUpperCase() : '';
   const name = typeof rawName === 'string' ? stripControlChars(rawName).trim() : '';

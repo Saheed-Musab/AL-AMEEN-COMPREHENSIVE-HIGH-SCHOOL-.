@@ -46,3 +46,19 @@ export function getDocumentTitleForPage(page: PublicPage): string {
   if (page === 'home') return SCHOOL_BASE_TITLE;
   return `${PUBLIC_PAGE_LABELS[page]} | Al-Ameen Comprehensive High School`;
 }
+
+const PORTAL_PATH_SET = new Set(['/portal', '/login', '/signin', '/setup', '/dashboard', '/admin']);
+
+export function isPortalPathname(pathname: string): boolean {
+  const normalized = (pathname || '/').trim().toLowerCase().replace(/\/+$/, '') || '/';
+  return PORTAL_PATH_SET.has(normalized) || normalized.startsWith('/admin/') || normalized.startsWith('/portal/');
+}
+
+export function isAdminPathname(pathname: string): boolean {
+  const normalized = (pathname || '/').trim().toLowerCase().replace(/\/+$/, '') || '/';
+  return normalized === '/admin' || normalized.startsWith('/admin/');
+}
+
+export function getDashboardPathForRole(role: string): string {
+  return role === 'super_admin' || role === 'admin' ? '/admin' : '/portal';
+}

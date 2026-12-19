@@ -10,11 +10,19 @@ import { PrincipalDashboard } from './pages/dashboards/PrincipalDashboard';
 import { TeacherDashboard } from './pages/dashboards/TeacherDashboard';
 import { StudentDashboard } from './pages/dashboards/StudentDashboard';
 import { ParentDashboard } from './pages/dashboards/ParentDashboard';
-import { apiRequest, setInMemoryToken, useVisibilityPolling } from './lib/api';
 import {
+  apiRequest,
+  setInMemoryToken,
+  setUnauthorizedHandler,
+  useVisibilityPolling,
+} from './lib/api';
+import {
+  getDashboardPathForRole,
   getDocumentTitleForPage,
   getPageFromPathname,
   getPathForPage,
+  isAdminPathname,
+  isPortalPathname,
 } from './lib/navigation';
 import type { AuthUser, PublicBootstrapData } from './types/school';
 
@@ -22,7 +30,15 @@ export default function App() {
   const [bootstrap, setBootstrap] = useState<PublicBootstrapData | null>(null);
   const [loading, setLoading] = useState(true);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<'public' | 'portal_auth' | 'dashboard'>('public');
+  const [viewMode, setViewMode] = useState<'public' | 'portal_auth' | 'dashboard'>(() => {
+    if (typeof window === 'undefined') return 'public';
+    return isPortalPathname(window.location.pathname) ? 'portal_auth' : 'public';
+  });
+  const [authChecking, setAuthChecking] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return isPortalPathname(window.location.pathname);
+  });
+  const [authNotice, setAuthNotice] = useState('');
   const [publicPage, setPublicPage] = useState<PublicPage>(() => {
     if (typeof window === 'undefined') return 'home';
     return getPageFromPathname(window.location.pathname);
@@ -32,6 +48,8 @@ export default function App() {
   const [admissionOpen, setAdmissionOpen] = useState(false);
   const [user, setUser] = useState<AuthUser | null>(null);
 
+  const userRef = useRef<AuthUser | null>(null);
+  userRef.current = user;
   const publicVersionRef = useRef<string | null>(null);
 
   const loadBootstrap = useCallback(() => {
@@ -56,6 +74,60 @@ export default function App() {
       .catch(() => {});
   }, [loadBootstrap]);
 
+  // Restore active authenticated session from HttpOnly cookie across page refreshes
+  useEffect(() => {
+    let cancelled = false;
+    const requestedPortal =
+      typeof window !== 'undefined' && isPortalPathname(window.location.pathname);
+    const requestedAdmin =
+      typeof window !== 'undefined' && isAdminPathname(window.location.pathname);
+
+    apiRequest<{ user: AuthUser }>('/api/auth/me')
+      .then((res) => {
+        if (cancelled || !res?.user) return;
+        setUser(res.user);
+        setAuthNotice('');
+        if (requestedPortal) {
+          const targetPath = getDashboardPathForRole(res.user.role);
+          if (typeof window !== 'undefined' && requestedAdmin && targetPath !== '/admin') {
+            window.history.replaceState({ viewMode: 'dashboard' }, '', targetPath);
+          } else if (typeof window !== 'undefined' && window.location.pathname !== targetPath) {
+            window.history.replaceState({ viewMode: 'dashboard' }, '', targetPath);
+          }
+          setViewMode('dashboard');
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setInMemoryToken(null);
+        setUser(null);
+        if (requestedPortal) {
+          setViewMode('portal_auth');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setAuthChecking(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Redirect to sign-in cleanly if any protected portal API reports session expiry (401)
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setInMemoryToken(null);
+      setUser(null);
+      setAuthNotice('Your session has expired. Please sign in again.');
+      setViewMode('portal_auth');
+      if (typeof window !== 'undefined') {
+        window.history.replaceState({ viewMode: 'portal_auth' }, '', '/portal');
+      }
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
   useVisibilityPolling(
     async () => {
       const res = await apiRequest<{ version: string }>('/api/public/version');
@@ -73,23 +145,41 @@ export default function App() {
   // Synchronize initial history state and browser Back/Forward buttons
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const initialPage = getPageFromPathname(window.location.pathname);
-    if (!window.history.state || !window.history.state.publicPage) {
-      window.history.replaceState(
-        { publicPage: initialPage, prevPage: null },
-        '',
-        getPathForPage(initialPage)
-      );
+    if (!isPortalPathname(window.location.pathname)) {
+      const initialPage = getPageFromPathname(window.location.pathname);
+      if (!window.history.state || !window.history.state.publicPage) {
+        window.history.replaceState(
+          { publicPage: initialPage, prevPage: null, viewMode: 'public' },
+          '',
+          getPathForPage(initialPage)
+        );
+      }
     }
 
     const onPopState = (event: PopStateEvent) => {
+      const currentPath = window.location.pathname;
+      if (isPortalPathname(currentPath)) {
+        setAdmissionOpen(false);
+        const activeUser = userRef.current;
+        if (activeUser) {
+          const targetPath = getDashboardPathForRole(activeUser.role);
+          if (isAdminPathname(currentPath) && targetPath !== '/admin') {
+            window.history.replaceState({ viewMode: 'dashboard' }, '', targetPath);
+          }
+          setViewMode('dashboard');
+        } else {
+          setViewMode('portal_auth');
+        }
+        window.scrollTo({ top: 0, behavior: 'auto' });
+        return;
+      }
       const statePage = event.state?.publicPage as PublicPage | undefined;
-      const targetPage = statePage || getPageFromPathname(window.location.pathname);
+      const targetPage = statePage || getPageFromPathname(currentPath);
       const prev = (event.state?.prevPage as PublicPage | null | undefined) ?? null;
       setPublicPage(targetPage);
       setPreviousPage(prev);
       setAdmissionOpen(false);
-      setViewMode((current) => (current === 'dashboard' ? current : 'public'));
+      setViewMode('public');
       window.scrollTo({ top: 0, behavior: 'auto' });
     };
 
@@ -111,7 +201,8 @@ export default function App() {
       if (viewMode !== 'public') {
         setViewMode('public');
       }
-      if (nextPage === publicPage) {
+      const targetPath = getPathForPage(nextPage);
+      if (nextPage === publicPage && (typeof window === 'undefined' || window.location.pathname === targetPath)) {
         window.scrollTo({ top: 0, behavior: 'smooth' });
         return;
       }
@@ -120,9 +211,9 @@ export default function App() {
       setPublicPage(nextPage);
       if (typeof window !== 'undefined') {
         window.history.pushState(
-          { publicPage: nextPage, prevPage: prev },
+          { publicPage: nextPage, prevPage: prev, viewMode: 'public' },
           '',
-          getPathForPage(nextPage)
+          targetPath
         );
         window.scrollTo({ top: 0, behavior: 'smooth' });
       }
@@ -140,22 +231,66 @@ export default function App() {
 
   const handleOpenPortal = (hint?: 'student' | 'staff') => {
     setPortalHint(hint);
+    setAuthNotice('');
     if (user) {
+      const targetPath = getDashboardPathForRole(user.role);
       setViewMode('dashboard');
+      if (typeof window !== 'undefined' && window.location.pathname !== targetPath) {
+        window.history.pushState({ viewMode: 'dashboard' }, '', targetPath);
+      }
     } else {
       setViewMode('portal_auth');
+      if (typeof window !== 'undefined' && window.location.pathname !== '/portal') {
+        window.history.pushState({ viewMode: 'portal_auth' }, '', '/portal');
+      }
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
+
+  const handleReturnWebsite = useCallback(() => {
+    setViewMode('public');
+    if (typeof window !== 'undefined') {
+      const targetPath = getPathForPage(publicPage);
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState(
+          { publicPage, prevPage: previousPage, viewMode: 'public' },
+          '',
+          targetPath
+        );
+      }
+    }
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, [previousPage, publicPage]);
+
+  const handleAuthenticated = useCallback((loggedInUser: AuthUser) => {
+    setUser(loggedInUser);
+    setAuthNotice('');
+    setViewMode('dashboard');
+    setBootstrap((prev) => (prev ? { ...prev, needsAdminSetup: false } : prev));
+    if (typeof window !== 'undefined') {
+      const targetPath = getDashboardPathForRole(loggedInUser.role);
+      window.history.replaceState({ viewMode: 'dashboard' }, '', targetPath);
+    }
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, []);
 
   const handleSignOut = async () => {
     await apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => {});
     setInMemoryToken(null);
     setUser(null);
+    setAuthNotice('');
+    setPublicPage('home');
     setViewMode('public');
+    if (typeof window !== 'undefined') {
+      window.history.replaceState({ publicPage: 'home', prevPage: null, viewMode: 'public' }, '', '/');
+    }
   };
 
-  if (loading) {
+  const handleBootstrapAlreadyCompleted = useCallback(() => {
+    setBootstrap((prev) => (prev ? { ...prev, needsAdminSetup: false } : prev));
+  }, []);
+
+  if (loading || (viewMode !== 'public' && authChecking)) {
     return (
       <div
         role="status"
@@ -167,9 +302,70 @@ export default function App() {
           <p className="font-serif text-lg font-semibold text-slate-900">
             Al-Ameen Comprehensive High School
           </p>
-          <p className="mt-1 text-sm text-slate-600">Loading school website...</p>
+          <p className="mt-1 text-sm text-slate-600">
+            {authChecking ? 'Verifying portal session...' : 'Loading school website...'}
+          </p>
         </div>
       </div>
+    );
+  }
+
+  if (viewMode === 'portal_auth' || (viewMode === 'dashboard' && !user)) {
+    return (
+      <PortalAuth
+        initialHint={portalHint}
+        initialNotice={authNotice}
+        onBackToSite={handleReturnWebsite}
+        onAuthenticated={handleAuthenticated}
+        onBootstrapAlreadyCompleted={handleBootstrapAlreadyCompleted}
+      />
+    );
+  }
+
+  if (viewMode === 'dashboard' && user) {
+    if (user.role === 'super_admin' || user.role === 'admin') {
+      return (
+        <AdminDashboard
+          user={user}
+          onSignOut={handleSignOut}
+          onReturnWebsite={handleReturnWebsite}
+          onContentChanged={loadBootstrap}
+        />
+      );
+    }
+    if (user.role === 'principal') {
+      return (
+        <PrincipalDashboard
+          user={user}
+          onSignOut={handleSignOut}
+          onReturnWebsite={handleReturnWebsite}
+        />
+      );
+    }
+    if (user.role === 'teacher') {
+      return (
+        <TeacherDashboard
+          user={user}
+          onSignOut={handleSignOut}
+          onReturnWebsite={handleReturnWebsite}
+        />
+      );
+    }
+    if (user.role === 'parent') {
+      return (
+        <ParentDashboard
+          user={user}
+          onSignOut={handleSignOut}
+          onReturnWebsite={handleReturnWebsite}
+        />
+      );
+    }
+    return (
+      <StudentDashboard
+        user={user}
+        onSignOut={handleSignOut}
+        onReturnWebsite={handleReturnWebsite}
+      />
     );
   }
 
@@ -199,66 +395,6 @@ export default function App() {
           </button>
         </div>
       </div>
-    );
-  }
-
-  if (viewMode === 'portal_auth') {
-    return (
-      <PortalAuth
-        initialHint={portalHint}
-        onBackToSite={() => setViewMode('public')}
-        onAuthenticated={(loggedInUser) => {
-          setUser(loggedInUser);
-          setViewMode('dashboard');
-        }}
-      />
-    );
-  }
-
-  if (viewMode === 'dashboard' && user) {
-    if (user.role === 'super_admin' || user.role === 'admin') {
-      return (
-        <AdminDashboard
-          user={user}
-          onSignOut={handleSignOut}
-          onReturnWebsite={() => setViewMode('public')}
-          onContentChanged={loadBootstrap}
-        />
-      );
-    }
-    if (user.role === 'principal') {
-      return (
-        <PrincipalDashboard
-          user={user}
-          onSignOut={handleSignOut}
-          onReturnWebsite={() => setViewMode('public')}
-        />
-      );
-    }
-    if (user.role === 'teacher') {
-      return (
-        <TeacherDashboard
-          user={user}
-          onSignOut={handleSignOut}
-          onReturnWebsite={() => setViewMode('public')}
-        />
-      );
-    }
-    if (user.role === 'parent') {
-      return (
-        <ParentDashboard
-          user={user}
-          onSignOut={handleSignOut}
-          onReturnWebsite={() => setViewMode('public')}
-        />
-      );
-    }
-    return (
-      <StudentDashboard
-        user={user}
-        onSignOut={handleSignOut}
-        onReturnWebsite={() => setViewMode('public')}
-      />
     );
   }
 

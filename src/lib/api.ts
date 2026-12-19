@@ -2,6 +2,19 @@ import { useEffect, useRef, useState } from 'react';
 
 // In-memory session token store (never persisted in localStorage/sessionStorage)
 let authToken: string | null = null;
+let onUnauthorizedHandler: ((path: string) => void) | null = null;
+
+export class ApiError extends Error {
+  status: number;
+  details?: Record<string, unknown>;
+
+  constructor(status: number, message: string, details?: Record<string, unknown>) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.details = details;
+  }
+}
 
 export function setInMemoryToken(token: string | null): void {
   authToken = token;
@@ -9,6 +22,10 @@ export function setInMemoryToken(token: string | null): void {
 
 export function getInMemoryToken(): string | null {
   return authToken;
+}
+
+export function setUnauthorizedHandler(handler: ((path: string) => void) | null): void {
+  onUnauthorizedHandler = handler;
 }
 
 export async function apiRequest<T = unknown>(
@@ -19,11 +36,18 @@ export async function apiRequest<T = unknown>(
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
   }
+  if (!headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'XMLHttpRequest');
+  }
   if (authToken) {
     headers.set('Authorization', `Bearer ${authToken}`);
   }
 
-  const res = await fetch(url, { ...options, headers });
+  const res = await fetch(url, {
+    ...options,
+    credentials: options.credentials ?? 'same-origin',
+    headers,
+  });
   const text = await res.text();
   let data: unknown = {};
   if (text) {
@@ -39,7 +63,14 @@ export async function apiRequest<T = unknown>(
       typeof data === 'object' && data !== null && 'error' in data
         ? String((data as { error: unknown }).error)
         : `Request failed (${res.status})`;
-    throw new Error(errMsg);
+    const details =
+      typeof data === 'object' && data !== null && 'details' in data && typeof (data as { details: unknown }).details === 'object'
+        ? ((data as { details: Record<string, unknown> }).details ?? undefined)
+        : undefined;
+    if (res.status === 401 && url.startsWith('/api/portal/') && onUnauthorizedHandler) {
+      onUnauthorizedHandler(url);
+    }
+    throw new ApiError(res.status, errMsg, details);
   }
   return data as T;
 }
@@ -175,7 +206,7 @@ export function useAuthorizedImageUrl(photoUrl?: string | null): string | null {
       headers.set('Authorization', `Bearer ${authToken}`);
     }
 
-    fetch(photoUrl, { headers })
+    fetch(photoUrl, { credentials: 'same-origin', headers })
       .then((res) => (res.ok ? res.blob() : null))
       .then((blob) => {
         if (cancelled || !blob) return;

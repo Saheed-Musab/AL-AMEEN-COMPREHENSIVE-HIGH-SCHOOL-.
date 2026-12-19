@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test, { after, before, describe } from 'node:test';
@@ -832,5 +833,558 @@ describe('Al-Ameen Production Readiness Remediation Tests', () => {
     assert.match(mig006Content, /IF v_lock\.claim_token_hash IS DISTINCT FROM v_provided_hash THEN/);
     assert.match(mig006Content, /v_lease_secs := GREATEST\(10, COALESCE\(p_lease_seconds, 120\)\);/);
     assert.match(mig006Content, /v_lock\.claimed_at < NOW\(\) - make_interval\(secs => v_lease_secs\)/);
+
+    // Verify all 5 CREATE OR REPLACE FUNCTION definitions match REVOKE/GRANT signatures verbatim
+    const expectedSignatures: Array<{ name: string; types: string }> = [
+      { name: 'claim_super_admin_bootstrap', types: 'INTEGER' },
+      { name: 'complete_super_admin_bootstrap', types: 'UUID, TEXT, TEXT, TEXT, TEXT, INTEGER' },
+      { name: 'release_super_admin_bootstrap', types: 'TEXT, INTEGER' },
+      { name: 'consume_rate_limit', types: 'TEXT, INTEGER, INTEGER' },
+      { name: 'replace_grading_scales', types: 'JSONB' },
+    ];
+    for (const { name, types } of expectedSignatures) {
+      const defRegex = new RegExp(`CREATE OR REPLACE FUNCTION public\\.${name}\\(([\\s\\S]*?)\\)\\s*RETURNS`, 'i');
+      const defMatch = defRegex.exec(mig006Content);
+      assert.ok(defMatch, `Missing function definition for public.${name}`);
+      const rawArgs = defMatch[1].trim();
+      const parsedTypes = rawArgs
+        ? rawArgs
+            .split(',')
+            .map((part) => part.trim().split(/\s+/)[1]?.toUpperCase() || '')
+            .join(', ')
+        : '';
+      assert.equal(parsedTypes, types, `Definition signature mismatch for public.${name}`);
+
+      const revokeLine = `REVOKE ALL ON FUNCTION public.${name}(${types}) FROM PUBLIC, anon, authenticated;`;
+      const grantLine = `GRANT EXECUTE ON FUNCTION public.${name}(${types}) TO service_role;`;
+      assert.ok(mig006Content.includes(revokeLine), `Missing exact REVOKE for public.${name}(${types})`);
+      assert.ok(mig006Content.includes(grantLine), `Missing exact GRANT for public.${name}(${types})`);
+    }
+    // Ensure no broad grants to PUBLIC, anon, or authenticated exist in Migration 006
+    assert.equal(
+      /GRANT\s+EXECUTE\s+ON\s+FUNCTION\s+[\s\S]*?\s+TO\s+(PUBLIC|anon|authenticated)\b/i.test(mig006Content),
+      false
+    );
+  });
+
+  test('13. Post-bootstrap auth flow, HttpOnly cookie session persistence, CSRF & protected routes', async () => {
+    // 1. Bootstrap already completed: /api/auth/status reports completed and is non-cacheable
+    const statusRes = await httpJson('/api/auth/status');
+    assert.equal(statusRes.status, 200);
+    assert.equal(statusRes.json.needsAdminSetup, false);
+    assert.equal(statusRes.json.bootstrapCompleted, true);
+    assert.match(statusRes.headers.get('cache-control') || '', /no-store/i);
+
+    // Repeating bootstrap returns 403 with structured completion details
+    process.env.ADMIN_BOOTSTRAP_PASSCODE = 'AlAmeen-Bootstrap-Test-2026';
+    try {
+      const repeatRes = await httpJson('/api/auth/bootstrap-admin', {
+        method: 'POST',
+        body: {
+          full_name: 'Duplicate Admin',
+          email: 'dup@alameen.test',
+          password: 'StrongPassword123!',
+          bootstrap_passcode: 'AlAmeen-Bootstrap-Test-2026',
+        },
+      });
+      assert.equal(repeatRes.status, 403);
+      assert.equal(repeatRes.json.error, 'Initial administrator has already been configured.');
+      const details = repeatRes.json.details as Record<string, unknown>;
+      assert.equal(details?.code, 'BOOTSTRAP_ALREADY_COMPLETED');
+      assert.equal(details?.bootstrapCompleted, true);
+    } finally {
+      delete process.env.ADMIN_BOOTSTRAP_PASSCODE;
+    }
+
+    // 2. Unauthenticated visitors cannot access protected admin routes
+    const unauthMe = await httpJson('/api/auth/me');
+    assert.equal(unauthMe.status, 401);
+    const unauthOverview = await httpJson('/api/portal/admin/overview');
+    assert.equal(unauthOverview.status, 401);
+
+    // 3. Invalid password returns clear 401 error
+    const badLogin = await httpJson('/api/auth/login', {
+      method: 'POST',
+      body: { identifier: 'super0@alameen.test', password: 'WrongPassword!' },
+    });
+    assert.equal(badLogin.status, 401);
+    assert.match(String(badLogin.json.error || ''), /invalid/i);
+
+    // Find the winning Super Admin email from test 1
+    let winnerEmail = '';
+    for (let idx = 0; idx < 5; idx++) {
+      const candidate = `super${idx}@alameen.test`;
+      const probe = await httpJson('/api/auth/login', {
+        method: 'POST',
+        body: { identifier: candidate, password: 'StrongPassword123!' },
+      });
+      if (probe.status === 200) {
+        winnerEmail = candidate;
+        break;
+      }
+    }
+    assert.ok(winnerEmail, 'Expected one winning Super Admin account from Test 1');
+
+    // 4. Existing Super Admin signs in and receives HttpOnly session cookie
+    const loginRes = await httpJson('/api/auth/login', {
+      method: 'POST',
+      body: { identifier: winnerEmail, password: 'StrongPassword123!' },
+    });
+    assert.equal(loginRes.status, 200);
+    assert.equal((loginRes.json.user as Record<string, unknown>).role, 'super_admin');
+    const setCookieHeader = loginRes.headers.get('set-cookie') || '';
+    assert.match(setCookieHeader, /al_ameen_session=/);
+    assert.match(setCookieHeader, /HttpOnly/i);
+    const cookiePair = setCookieHeader.split(';')[0];
+
+    // 5. Session persists across page refresh via cookie-only /api/auth/me (no Bearer header)
+    const meRes = await httpJson('/api/auth/me', {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(meRes.status, 200);
+    assert.equal((meRes.json.user as Record<string, unknown>).role, 'super_admin');
+    assert.equal((meRes.json.user as Record<string, unknown>).email, winnerEmail);
+    assert.match(meRes.headers.get('cache-control') || '', /no-store/i);
+
+    // 6. Administrator dashboard loads successfully using persisted cookie
+    const adminOverview = await httpJson('/api/portal/admin/overview', {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(adminOverview.status, 200);
+    assert.ok(adminOverview.json.metrics);
+
+    // 7. Cookie-authenticated mutating request without Origin or X-Requested-With is blocked (CSRF)
+    const csrfBlocked = await httpJson('/api/portal/notifications/mark-read', {
+      method: 'POST',
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(csrfBlocked.status, 403);
+
+    // Cookie-authenticated mutating request WITH X-Requested-With succeeds
+    const csrfAllowed = await httpJson('/api/portal/notifications/mark-read', {
+      method: 'POST',
+      headers: { Cookie: cookiePair, 'X-Requested-With': 'XMLHttpRequest' },
+    });
+    assert.equal(csrfAllowed.status, 200);
+
+    // 8. Logout revokes token AND clears HttpOnly cookie
+    const logoutRes = await httpJson('/api/auth/logout', {
+      method: 'POST',
+      headers: { Cookie: cookiePair, 'X-Requested-With': 'XMLHttpRequest' },
+    });
+    assert.equal(logoutRes.status, 200);
+    assert.match(logoutRes.headers.get('set-cookie') || '', /Max-Age=0/i);
+
+    const afterLogoutMe = await httpJson('/api/auth/me', {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(afterLogoutMe.status, 401);
+
+    // 9. Frontend auth flow guarantees: no localStorage/sessionStorage token storage & clean setup exit
+    const apiSource = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/api.ts'), 'utf8');
+    assert.equal(/\b(localStorage|sessionStorage)\s*\./.test(apiSource), false);
+    const portalAuthSource = fs.readFileSync(path.resolve(process.cwd(), 'src/pages/PortalAuth.tsx'), 'utf8');
+    assert.match(portalAuthSource, /isBootstrapAlreadyCompletedError/);
+    assert.match(portalAuthSource, /Already configured\? Sign In to Portal/);
+    const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+    assert.match(appSource, /\/api\/auth\/me/);
+    assert.match(appSource, /setUnauthorizedHandler/);
+    assert.match(appSource, /isPortalPathname/);
+  });
+
+  test('14. Serverless entrypoint (api/index.ts), HTTPS cookie attributes, Origin CSRF check, and expired-cookie logout clearing', async () => {
+    const { default: serverlessApp } = await import('../api/index.ts');
+    const srv = http.createServer(serverlessApp);
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address() as AddressInfo;
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    const reqJson = async (
+      route: string,
+      opts: { method?: string; headers?: Record<string, string>; body?: unknown } = {}
+    ) => {
+      const headers: Record<string, string> = { ...(opts.headers || {}) };
+      if (opts.body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+      }
+      const res = await fetch(`${base}${route}`, {
+        method: opts.method || 'GET',
+        headers,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      });
+      const text = await res.text();
+      let json: Record<string, unknown> = {};
+      try {
+        json = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        json = { raw: text };
+      }
+      return { status: res.status, headers: res.headers, json };
+    };
+
+    try {
+      // Status endpoint through api/index.ts
+      const statusRes = await reqJson('/api/auth/status');
+      assert.equal(statusRes.status, 200);
+      assert.equal(statusRes.json.bootstrapCompleted, true);
+      assert.equal(statusRes.json.needsAdminSetup, false);
+      assert.match(statusRes.headers.get('cache-control') || '', /no-store/i);
+
+      // Re-bootstrap blocked through api/index.ts
+      const dupBootstrap = await reqJson('/api/auth/bootstrap-admin', {
+        method: 'POST',
+        body: {
+          full_name: 'Duplicate Admin',
+          email: 'dup-serverless@alameen.test',
+          password: 'StrongPassword123!',
+          bootstrap_passcode: process.env.ADMIN_BOOTSTRAP_PASSCODE,
+        },
+      });
+      assert.equal(dupBootstrap.status, 403);
+      assert.equal((dupBootstrap.json.details as Record<string, unknown>)?.code, 'BOOTSTRAP_ALREADY_COMPLETED');
+
+      // Find winning Super Admin from Test 1
+      let winnerEmail = '';
+      for (let idx = 0; idx < 5; idx++) {
+        const candidate = `super${idx}@alameen.test`;
+        const probe = await reqJson('/api/auth/login', {
+          method: 'POST',
+          headers: { 'X-Forwarded-Proto': 'https' },
+          body: { identifier: candidate, password: 'StrongPassword123!' },
+        });
+        if (probe.status === 200) {
+          winnerEmail = candidate;
+          const httpsCookie = probe.headers.get('set-cookie') || '';
+          assert.match(httpsCookie, /al_ameen_session=/);
+          assert.match(httpsCookie, /Path=\//i);
+          assert.match(httpsCookie, /HttpOnly/i);
+          assert.match(httpsCookie, /Max-Age=43200/i);
+          assert.match(httpsCookie, /Secure/i);
+          assert.match(httpsCookie, /SameSite=None/i);
+          assert.match(httpsCookie, /Partitioned/i);
+
+          const cookiePair = httpsCookie.split(';')[0];
+
+          // Session restore through api/index.ts
+          const meRes = await reqJson('/api/auth/me', {
+            headers: { Cookie: cookiePair, 'X-Forwarded-Proto': 'https' },
+          });
+          assert.equal(meRes.status, 200);
+          assert.equal((meRes.json.user as Record<string, unknown>).email, winnerEmail);
+
+          // Cross-origin Origin header without X-Requested-With is blocked
+          const crossOrigin = await reqJson('/api/portal/notifications/mark-read', {
+            method: 'POST',
+            headers: {
+              Cookie: cookiePair,
+              Origin: 'https://evil.example.com',
+              'X-Forwarded-Host': 'alameen.vercel.app',
+              'X-Forwarded-Proto': 'https',
+            },
+          });
+          assert.equal(crossOrigin.status, 403);
+
+          // Same-origin Origin matching X-Forwarded-Host is allowed
+          const sameOrigin = await reqJson('/api/portal/notifications/mark-read', {
+            method: 'POST',
+            headers: {
+              Cookie: cookiePair,
+              Origin: 'https://alameen.vercel.app',
+              'X-Forwarded-Host': 'alameen.vercel.app',
+              'X-Forwarded-Proto': 'https',
+            },
+          });
+          assert.equal(sameOrigin.status, 200);
+
+          // Logout through api/index.ts clears HTTPS cookie with matching Secure/SameSite/Partitioned attrs
+          const logoutRes = await reqJson('/api/auth/logout', {
+            method: 'POST',
+            headers: {
+              Cookie: cookiePair,
+              'X-Requested-With': 'XMLHttpRequest',
+              'X-Forwarded-Proto': 'https',
+            },
+          });
+          assert.equal(logoutRes.status, 200);
+          const clearCookie = logoutRes.headers.get('set-cookie') || '';
+          assert.match(clearCookie, /Max-Age=0/i);
+          assert.match(clearCookie, /Secure/i);
+          assert.match(clearCookie, /SameSite=None/i);
+          assert.match(clearCookie, /Partitioned/i);
+          break;
+        }
+      }
+      assert.ok(winnerEmail, 'Expected Super Admin login via api/index.ts');
+
+      // Expired/invalid cookie on logout returns 401 and still clears cookie
+      const staleLogout = await reqJson('/api/auth/logout', {
+        method: 'POST',
+        headers: {
+          Cookie: 'al_ameen_session=invalid.expired.token',
+          'X-Requested-With': 'XMLHttpRequest',
+          'X-Forwarded-Proto': 'https',
+        },
+      });
+      assert.equal(staleLogout.status, 401);
+      assert.match(staleLogout.headers.get('set-cookie') || '', /Max-Age=0/i);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
+
+  test('15. Universal email support: Gmail, Outlook, Yahoo, custom domains, normalization & security checks', async () => {
+    const { isValidEmailAddress, normalizeEmail } = await import('../server/validation.ts');
+
+    // Normalization helper checks
+    assert.equal(normalizeEmail('  User.Name+tag@Gmail.COM  '), 'user.name+tag@gmail.com');
+    assert.equal(normalizeEmail(null), '');
+
+    // Provider-agnostic valid emails
+    for (const validEmail of [
+      'educator@gmail.com',
+      'user.name+portal@gmail.com',
+      'first_last@outlook.com',
+      'parent.member@yahoo.com',
+      'family@icloud.com',
+      'director@my-business.example.org',
+      'owner@mail.school.academy',
+    ]) {
+      assert.equal(isValidEmailAddress(validEmail), true, `Expected valid email: ${validEmail}`);
+    }
+
+    // Invalid email syntax rejected
+    for (const badEmail of [
+      '',
+      '@',
+      '@gmail.com',
+      'user@',
+      'user@localhost',
+      'a..b@gmail.com',
+      '.leading@yahoo.com',
+      'trailing.@outlook.com',
+      'has space@gmail.com',
+      'double@@gmail.com',
+      'bad@-domain.com',
+      'bad@domain.c',
+    ]) {
+      assert.equal(isValidEmailAddress(badEmail), false, `Expected invalid email: ${badEmail}`);
+    }
+
+    // Log in as winning Super Admin from Test 1
+    let adminToken = '';
+    for (let idx = 0; idx < 5; idx++) {
+      const probe = await httpJson('/api/auth/login', {
+        method: 'POST',
+        body: { identifier: `super${idx}@alameen.test`, password: 'StrongPassword123!' },
+      });
+      if (probe.status === 200 && typeof probe.json.token === 'string') {
+        adminToken = probe.json.token;
+        break;
+      }
+    }
+    assert.ok(adminToken, 'Expected winning Super Admin token');
+
+    // Create active accounts across Gmail, Outlook, Yahoo, and a custom business domain
+    const providers = [
+      { name: 'Gmail Teacher', raw: '  AlAmeen.Teacher+1@Gmail.COM  ', normalized: 'alameen.teacher+1@gmail.com', role: 'teacher' },
+      { name: 'Outlook Staff', raw: '  Staff_User@Outlook.COM ', normalized: 'staff_user@outlook.com', role: 'teacher' },
+      { name: 'Yahoo Parent', raw: 'Parent.User@YAHOO.com', normalized: 'parent.user@yahoo.com', role: 'parent' },
+      { name: 'Custom Principal', raw: 'Principal@alameen-partners.org', normalized: 'principal@alameen-partners.org', role: 'principal' },
+    ];
+
+    for (const acct of providers) {
+      const created = await httpJson('/api/portal/users', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}` },
+        body: {
+          full_name: acct.name,
+          email: acct.raw,
+          phone: '08012345678',
+          role: acct.role,
+          password: 'ValidPassword123!',
+        },
+      });
+      assert.equal(created.status, 201, `Failed creating ${acct.name}`);
+
+      // Sign in with mixed case + whitespace succeeds
+      const loginOk = await httpJson('/api/auth/login', {
+        method: 'POST',
+        body: { identifier: `  ${acct.normalized.toUpperCase()}  `, password: 'ValidPassword123!' },
+      });
+      assert.equal(loginOk.status, 200, `Failed login for ${acct.normalized}`);
+      assert.equal((loginOk.json.user as Record<string, unknown>).email, acct.normalized);
+    }
+
+    // Invalid email format rejected with 400 on login and teacher registration
+    for (const invalid of ['bad@', '@gmail.com', 'user@nodot', 'space email@yahoo.com']) {
+      const badLogin = await httpJson('/api/auth/login', {
+        method: 'POST',
+        body: { identifier: invalid, password: 'ValidPassword123!' },
+      });
+      assert.equal(badLogin.status, 400, `Expected 400 for invalid login email: ${invalid}`);
+
+      const badReg = await httpJson('/api/auth/teacher-register', {
+        method: 'POST',
+        body: {
+          full_name: 'Invalid Email User',
+          email: invalid,
+          phone: '08012345678',
+          password: 'ValidPassword123!',
+        },
+      });
+      assert.equal(badReg.status, 400, `Expected 400 for invalid registration email: ${invalid}`);
+    }
+
+    // Unknown valid email rejected with 401 (no auto-registration)
+    const unknownLogin = await httpJson('/api/auth/login', {
+      method: 'POST',
+      body: { identifier: 'nobody.here@icloud.com', password: 'ValidPassword123!' },
+    });
+    assert.equal(unknownLogin.status, 401);
+    const autoCreated = db.prepare('SELECT id FROM users WHERE LOWER(email) = ?').get('nobody.here@icloud.com');
+    assert.equal(autoCreated, undefined);
+
+    // Incorrect password rejected with 401
+    const wrongPass = await httpJson('/api/auth/login', {
+      method: 'POST',
+      body: { identifier: 'alameen.teacher+1@gmail.com', password: 'WrongPassword999!' },
+    });
+    assert.equal(wrongPass.status, 401);
+
+    // Pending teacher account rejected with 403
+    const pendingReg = await httpJson('/api/auth/teacher-register', {
+      method: 'POST',
+      body: {
+        full_name: 'Pending Gmail Teacher',
+        email: 'Pending.Teacher@Gmail.com',
+        phone: '08098765432',
+        password: 'ValidPassword123!',
+      },
+    });
+    assert.equal(pendingReg.status, 201);
+    const pendingLogin = await httpJson('/api/auth/login', {
+      method: 'POST',
+      body: { identifier: 'pending.teacher@gmail.com', password: 'ValidPassword123!' },
+    });
+    assert.equal(pendingLogin.status, 403);
+
+    // Suspended account rejected with 403
+    db.prepare('UPDATE users SET status = ? WHERE LOWER(email) = ?').run('suspended', 'staff_user@outlook.com');
+    const suspendedLogin = await httpJson('/api/auth/login', {
+      method: 'POST',
+      body: { identifier: 'staff_user@outlook.com', password: 'ValidPassword123!' },
+    });
+    assert.equal(suspendedLogin.status, 403);
+
+    // Confirm UI uses "Email Address" with provider-neutral placeholder (no "Official Email" or school domain hint)
+    const portalAuthSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/pages/PortalAuth.tsx'), 'utf8');
+    assert.equal(portalAuthSrc.includes('Official Email'), false);
+    assert.equal(portalAuthSrc.includes('alameenoyo.edu.ng'), false);
+    assert.match(portalAuthSrc, />Email Address</);
+  });
+
+  test('16. Migration 007 forward-only bootstrap RPC reconciliation safety & app RPC parity', async () => {
+    const mig007 = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase/migrations/007_reconcile_bootstrap_rpc_signatures.sql'),
+      'utf8'
+    );
+
+    // Transactional & idempotent schema reconciliation
+    assert.match(mig007, /^BEGIN;/m);
+    assert.match(mig007, /^COMMIT;/m);
+    assert.match(mig007, /ADD COLUMN IF NOT EXISTS claim_token_hash TEXT;/);
+    assert.match(mig007, /ENABLE ROW LEVEL SECURITY;/);
+    assert.match(mig007, /REVOKE ALL ON public\.system_bootstrap_lock FROM PUBLIC, anon, authenticated;/);
+    assert.match(mig007, /GRANT ALL ON public\.system_bootstrap_lock TO service_role;/);
+
+    // Dependency guard before dropping old/incompatible signatures, never using CASCADE
+    assert.match(mig007, /FROM pg_depend d/);
+    assert.match(mig007, /d\.refclassid = 'pg_proc'::regclass/);
+    assert.match(mig007, /pg_describe_object\(d\.classid, d\.objid, d\.objsubid\)/);
+    assert.match(mig007, /to_regprocedure\('public\.claim_super_admin_bootstrap\(integer\)'\)/);
+    assert.match(mig007, /v_old_claim, v_old_complete, v_old_release/);
+    assert.match(mig007, /DROP FUNCTION IF EXISTS public\.claim_super_admin_bootstrap\(INTEGER\);/);
+    assert.match(mig007, /DROP FUNCTION IF EXISTS public\.complete_super_admin_bootstrap\(UUID, TEXT, TEXT, TEXT\);/);
+    assert.match(mig007, /DROP FUNCTION IF EXISTS public\.release_super_admin_bootstrap\(\);/);
+    assert.equal(/DROP\s+FUNCTION[\s\S]{0,120}CASCADE/i.test(mig007), false);
+
+    const activeSql = mig007
+      .split('\n')
+      .filter((line) => !line.trimStart().startsWith('--'))
+      .join('\n');
+
+    // Verify 42P13 return-type replacement ordering: DROP before CREATE OR REPLACE ... RETURNS TEXT
+    const depCheckIdx = activeSql.indexOf('v_old_claim, v_old_complete, v_old_release');
+    const dropClaimIdx = activeSql.indexOf('DROP FUNCTION IF EXISTS public.claim_super_admin_bootstrap(INTEGER);');
+    const createClaimIdx = activeSql.indexOf('CREATE OR REPLACE FUNCTION public.claim_super_admin_bootstrap(p_lease_seconds INTEGER DEFAULT 120)');
+    assert.ok(depCheckIdx > -1 && dropClaimIdx > depCheckIdx, 'pg_depend check must precede DROP of claim_super_admin_bootstrap');
+    assert.ok(createClaimIdx > dropClaimIdx, 'DROP of claim_super_admin_bootstrap must precede CREATE OR REPLACE ... RETURNS TEXT');
+    assert.match(activeSql, /claim_super_admin_bootstrap\(p_lease_seconds INTEGER DEFAULT 120\)\s+RETURNS TEXT/);
+    assert.match(mig007, /pg_get_function_result\(p\.oid\) AS return_type/);
+
+    // Rollback block also drops claim_super_admin_bootstrap(INTEGER) before recreating old return type
+    assert.match(mig007, /--\s+DROP FUNCTION IF EXISTS public\.claim_super_admin_bootstrap\(INTEGER\);/);
+
+    // Fail-closed lease expiry check (missing claimed_at treated as expired)
+    assert.equal((activeSql.match(/IF v_lock\.claimed_at IS NULL OR v_lock\.claimed_at </g) || []).length, 2);
+
+    // Dynamic pgcrypto schema resolution with strict empty search_path
+    assert.match(activeSql, /FROM pg_extension e/);
+    assert.match(activeSql, /WHERE e\.extname = 'pgcrypto'/);
+    assert.match(activeSql, /format\('%I\.gen_random_bytes\(32\)', v_pgcrypto_schema\)/);
+    assert.match(activeSql, /format\('%I\.digest', v_pgcrypto_schema\)/);
+    assert.equal((activeSql.match(/SET search_path = ''/g) || []).length, 3);
+    assert.equal(activeSql.includes('public.profiles%%ROWTYPE;'), true);
+
+    // Single-overload invariant check across all 5 RPC names
+    assert.match(activeSql, /IF v_count <> 1 THEN/);
+    assert.match(mig007, /p\.prosecdef AS security_definer/);
+    assert.match(mig007, /p\.proconfig AS function_config/);
+
+    // Verify all 3 EXECUTE format($fn$...$fn$, ...) blocks have balanced placeholder counts
+    const formatBlocks = [...activeSql.matchAll(/EXECUTE format\(\$fn\$([\s\S]*?)\$fn\$,\s*([^;]+)\);/g)];
+    assert.equal(formatBlocks.length, 3);
+    for (const [, body, argList] of formatBlocks) {
+      const args = argList.split(',').map((s) => s.trim()).filter(Boolean);
+      const unescapedPlaceholders = (body.replace(/%%/g, '').match(/%s/g) || []).length;
+      assert.equal(unescapedPlaceholders, args.length, `format() placeholder mismatch for args: ${argList}`);
+    }
+
+    // Exact REVOKE, GRANT, and OWNER statements for all 5 canonical signatures
+    const canonicalSigs = [
+      'public.claim_super_admin_bootstrap(INTEGER)',
+      'public.complete_super_admin_bootstrap(UUID, TEXT, TEXT, TEXT, TEXT, INTEGER)',
+      'public.release_super_admin_bootstrap(TEXT, INTEGER)',
+      'public.consume_rate_limit(TEXT, INTEGER, INTEGER)',
+      'public.replace_grading_scales(JSONB)',
+    ];
+    for (const sig of canonicalSigs) {
+      assert.ok(activeSql.includes(`REVOKE ALL ON FUNCTION ${sig} FROM PUBLIC, anon, authenticated;`), `Missing REVOKE for ${sig}`);
+      assert.ok(activeSql.includes(`GRANT EXECUTE ON FUNCTION ${sig} TO service_role;`), `Missing GRANT for ${sig}`);
+      assert.ok(activeSql.includes(`ALTER FUNCTION ${sig} OWNER TO postgres;`), `Missing OWNER TO postgres for ${sig}`);
+    }
+
+    // Zero broad grants to PUBLIC, anon, or authenticated
+    assert.equal(
+      /GRANT\s+EXECUTE\s+ON\s+FUNCTION\s+[\s\S]*?\s+TO\s+(PUBLIC|anon|authenticated)\b/i.test(activeSql),
+      false
+    );
+
+    // PostgREST schema cache reload & rollback guidance present
+    assert.match(activeSql, /NOTIFY pgrst, 'reload schema';/);
+    assert.match(mig007, /ROLLBACK STRATEGY/);
+    assert.match(mig007, /PRE-APPLICATION BACKUP/);
+
+    // Parity check with SupabaseStore and rateLimit RPC invocations
+    const supaStoreSrc = fs.readFileSync(path.resolve(process.cwd(), 'server/store/supabaseStore.ts'), 'utf8');
+    assert.match(supaStoreSrc, /rpc\('claim_super_admin_bootstrap',\s*\{\s*p_lease_seconds:\s*120/);
+    assert.match(supaStoreSrc, /rpc\('complete_super_admin_bootstrap',\s*\{[\s\S]*?p_claim_token:/);
+    assert.match(supaStoreSrc, /rpc\('release_super_admin_bootstrap',\s*\{\s*p_claim_token:/);
+    assert.match(supaStoreSrc, /rpc\('replace_grading_scales',\s*\{\s*p_scales:/);
+    const rateLimitSrc = fs.readFileSync(path.resolve(process.cwd(), 'server/rateLimit.ts'), 'utf8');
+    assert.match(rateLimitSrc, /rpc\('consume_rate_limit',\s*\{\s*p_bucket_key:/);
   });
 });
+
+
+

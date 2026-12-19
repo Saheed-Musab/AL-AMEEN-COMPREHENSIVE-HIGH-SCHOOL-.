@@ -6,6 +6,11 @@ import {
   isProductionEnvironment,
 } from '../supabase.ts';
 import { HttpError } from '../media.ts';
+import {
+  clearSessionCookie,
+  extractSessionToken,
+  isTrustedSameOriginMutation,
+} from '../sessionCookie.ts';
 import { SqliteStore } from './sqliteStore.ts';
 import { SupabaseStore } from './supabaseStore.ts';
 import type { SchoolStore } from './types.ts';
@@ -119,15 +124,21 @@ export function getStore(): SchoolStore {
 }
 
 export async function requireStoreAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+  let usedCookie = false;
   try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    const extracted = extractSessionToken(req);
+    if (!extracted) {
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
-    const token = authHeader.slice(7).trim();
-    const session = await getStore().verifyRequestToken(token);
+    usedCookie = extracted.source === 'cookie';
+    if (usedCookie && !isTrustedSameOriginMutation(req)) {
+      res.status(403).json({ error: 'Cross-site request rejected.' });
+      return;
+    }
+    const session = await getStore().verifyRequestToken(extracted.token);
     if (!session) {
+      if (usedCookie) clearSessionCookie(req, res);
       res.status(401).json({ error: 'Invalid or expired session.' });
       return;
     }
@@ -140,6 +151,7 @@ export async function requireStoreAuth(req: AuthenticatedRequest, res: Response,
       res.status(err.status).json({ error: err.message });
       return;
     }
+    if (usedCookie) clearSessionCookie(req, res);
     res.status(401).json({ error: 'Authentication verification failed.' });
   }
 }

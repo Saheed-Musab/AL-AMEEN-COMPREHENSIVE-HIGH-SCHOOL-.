@@ -23,6 +23,8 @@ import {
 import { dispatchEnquiryEmail } from '../enquiryEmail.ts';
 import {
   escapePostgrestLike,
+  isValidEmailAddress,
+  normalizeEmail,
   timingSafeEqualStrings,
   validateGradingScales,
   validatePublicEnquiryPayload,
@@ -178,6 +180,28 @@ export class SupabaseStore implements SchoolStore {
       throw new HttpError(500, msg);
     }
     return (data?.length || 0) > 0;
+  }
+
+  private async isBootstrapCompleted(): Promise<boolean> {
+    const admin = getSupabaseAdmin();
+    const { data, error } = await admin
+      .from('system_bootstrap_lock')
+      .select('status')
+      .eq('id', 1)
+      .maybeSingle();
+    if (error) {
+      // Pre-006 schema (table missing) or transient read restriction: defer to profiles check
+      return false;
+    }
+    return data?.status === 'completed';
+  }
+
+  private async isAdminSetupCompleted(): Promise<boolean> {
+    const [hasAdmin, lockCompleted] = await Promise.all([
+      this.hasConfiguredAdmin(),
+      this.isBootstrapCompleted().catch(() => false),
+    ]);
+    return hasAdmin || lockCompleted;
   }
 
   private async getWebsiteContentBundle(): Promise<{
@@ -350,7 +374,7 @@ export class SupabaseStore implements SchoolStore {
         .eq('is_current', true)
         .limit(1)
         .maybeSingle(),
-      this.hasConfiguredAdmin().catch(() => true),
+      this.isAdminSetupCompleted().catch(() => true),
     ]);
 
     const firstQueryErr = annRes.error || galRes.error || clsRes.error || deptRes.error || csRes.error;
@@ -487,11 +511,18 @@ export class SupabaseStore implements SchoolStore {
     return { id, message: 'Enquiry recorded successfully.' };
   }
 
-  async getAuthStatus(): Promise<{ needsAdminSetup: boolean; requiresBootstrapPasscode: boolean; mode: 'supabase' | 'sqlite' }> {
+  async getAuthStatus(): Promise<{
+    needsAdminSetup: boolean;
+    requiresBootstrapPasscode: boolean;
+    bootstrapCompleted: boolean;
+    mode: 'supabase' | 'sqlite';
+  }> {
     const configuredPasscode = (process.env.ADMIN_BOOTSTRAP_PASSCODE || '').trim();
+    const completed = await this.isAdminSetupCompleted();
     return {
-      needsAdminSetup: !(await this.hasConfiguredAdmin()),
+      needsAdminSetup: !completed,
       requiresBootstrapPasscode: configuredPasscode.length > 0 || isProductionEnvironment(),
+      bootstrapCompleted: completed,
       mode: 'supabase',
     };
   }
@@ -518,11 +549,11 @@ export class SupabaseStore implements SchoolStore {
     }
 
     const cleanName = typeof payload.full_name === 'string' ? payload.full_name.trim() : '';
-    const cleanEmail = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+    const cleanEmail = normalizeEmail(payload.email);
     const cleanPhone = typeof payload.phone === 'string' ? payload.phone.trim() : '';
     const rawPassword = typeof payload.password === 'string' ? payload.password : '';
 
-    if (cleanName.length < 3 || !cleanEmail.includes('@') || rawPassword.length < 8) {
+    if (cleanName.length < 3 || !isValidEmailAddress(cleanEmail) || rawPassword.length < 8) {
       throw new HttpError(400, 'Provide a valid full name, email address, and password (minimum 8 characters).');
     }
 
@@ -537,7 +568,10 @@ export class SupabaseStore implements SchoolStore {
       let claimToken: string | null = null;
       if (!lockErr) {
         if (!claimTokenRes || typeof claimTokenRes !== 'string' || !claimTokenRes.trim()) {
-          throw new HttpError(403, 'Initial administrator has already been configured.');
+          throw new HttpError(403, 'Initial administrator has already been configured.', {
+            code: 'BOOTSTRAP_ALREADY_COMPLETED',
+            bootstrapCompleted: true,
+          });
         }
         claimToken = claimTokenRes.trim();
         claimedViaRpc = true;
@@ -547,7 +581,10 @@ export class SupabaseStore implements SchoolStore {
           throw new HttpError(500, formatSupabaseError(lockErr));
         }
         if (await this.hasConfiguredAdmin()) {
-          throw new HttpError(403, 'Initial administrator has already been configured.');
+          throw new HttpError(403, 'Initial administrator has already been configured.', {
+            code: 'BOOTSTRAP_ALREADY_COMPLETED',
+            bootstrapCompleted: true,
+          });
         }
       }
 
@@ -557,7 +594,7 @@ export class SupabaseStore implements SchoolStore {
         const { data: existingProfile } = await admin
           .from('profiles')
           .select('id')
-          .ilike('email', cleanEmail)
+          .ilike('email', escapePostgrestLike(cleanEmail))
           .maybeSingle();
         if (existingProfile) {
           throw new HttpError(409, 'An account with this email already exists.');
@@ -588,13 +625,24 @@ export class SupabaseStore implements SchoolStore {
             p_phone: cleanPhone || null,
           });
           if (finErr || !finalized) {
-            throw new HttpError(403, finErr?.message || 'Failed to finalize administrator profile.');
+            const finMsg = finErr?.message || 'Failed to finalize administrator profile.';
+            const alreadyDone =
+              finMsg.toLowerCase().includes('already been configured') ||
+              finMsg.toLowerCase().includes('already completed');
+            throw new HttpError(
+              403,
+              finMsg,
+              alreadyDone ? { code: 'BOOTSTRAP_ALREADY_COMPLETED', bootstrapCompleted: true } : undefined
+            );
           }
           user = mapProfileToAuthUser(finalized as Record<string, unknown>);
         } else {
           // Fallback pre-006 check to prevent duplicate super admin creation
           if (await this.hasConfiguredAdmin()) {
-            throw new HttpError(403, 'Initial administrator has already been configured.');
+            throw new HttpError(403, 'Initial administrator has already been configured.', {
+              code: 'BOOTSTRAP_ALREADY_COMPLETED',
+              bootstrapCompleted: true,
+            });
           }
           const { data: insertedProfile, error: profErr } = await admin
             .from('profiles')
@@ -625,7 +673,11 @@ export class SupabaseStore implements SchoolStore {
           password: rawPassword,
         });
         if (signInErr || !signInData.session) {
-          throw new HttpError(500, signInErr?.message || 'Administrator created, but session initialization failed.');
+          throw new HttpError(
+            500,
+            'Initial administrator account was created, but automatic sign-in could not complete. Please sign in using your email and password.',
+            { code: 'BOOTSTRAP_SIGNIN_FAILED', bootstrapCompleted: true }
+          );
         }
 
         await this.recordAudit({
@@ -652,27 +704,59 @@ export class SupabaseStore implements SchoolStore {
   }
 
   async login(identifier: string, password: string): Promise<{ token: string; user: AuthUser }> {
-    const cleanId = identifier.trim();
-    if (!cleanId || !password) {
+    const trimmedId = identifier.trim();
+    if (!trimmedId || !password) {
       throw new HttpError(400, 'Email or registration number and password are required.');
     }
 
-    const admin = getSupabaseAdmin();
-    const { data: byEmail } = await admin
-      .from('profiles')
-      .select('id, email, reg_number, full_name, phone, role, status, must_change_password')
-      .ilike('email', cleanId)
-      .maybeSingle();
+    const isEmailAttempt = trimmedId.includes('@');
+    const cleanId = isEmailAttempt ? normalizeEmail(trimmedId) : trimmedId;
+    if (isEmailAttempt && !isValidEmailAddress(cleanId)) {
+      throw new HttpError(400, 'Please enter a valid email address.');
+    }
 
-    const profile =
-      byEmail ||
-      (
-        await admin
-          .from('profiles')
-          .select('id, email, reg_number, full_name, phone, role, status, must_change_password')
-          .ilike('reg_number', cleanId)
-          .maybeSingle()
-      ).data;
+    const admin = getSupabaseAdmin();
+    const escapedId = escapePostgrestLike(cleanId);
+    let profile: {
+      id: unknown;
+      email: unknown;
+      reg_number: unknown;
+      full_name: unknown;
+      phone: unknown;
+      role: unknown;
+      status: unknown;
+      must_change_password: unknown;
+    } | null = null;
+
+    if (isEmailAttempt) {
+      const { data: byEmail, error: emailLookupErr } = await admin
+        .from('profiles')
+        .select('id, email, reg_number, full_name, phone, role, status, must_change_password')
+        .ilike('email', escapedId)
+        .maybeSingle();
+      if (emailLookupErr) {
+        const msg = formatSupabaseError(emailLookupErr);
+        if (emailLookupErr.code === '42501' || msg.toLowerCase().includes('permission denied')) {
+          throw new HttpError(503, 'Database permission denied while verifying account profile.');
+        }
+        throw new HttpError(500, msg);
+      }
+      profile = byEmail;
+    } else {
+      const { data: byReg, error: regLookupErr } = await admin
+        .from('profiles')
+        .select('id, email, reg_number, full_name, phone, role, status, must_change_password')
+        .ilike('reg_number', escapedId)
+        .maybeSingle();
+      if (regLookupErr) {
+        const msg = formatSupabaseError(regLookupErr);
+        if (regLookupErr.code === '42501' || msg.toLowerCase().includes('permission denied')) {
+          throw new HttpError(503, 'Database permission denied while verifying account profile.');
+        }
+        throw new HttpError(500, msg);
+      }
+      profile = byReg;
+    }
 
     if (!profile) {
       throw new HttpError(401, 'Invalid login credentials.');
@@ -684,10 +768,15 @@ export class SupabaseStore implements SchoolStore {
       throw new HttpError(403, 'This account has been suspended. Contact the School Administrator.');
     }
 
-    let authEmail = profile.email ? String(profile.email) : '';
+    let authEmail = profile.email ? normalizeEmail(String(profile.email)) : '';
     if (!authEmail) {
-      const { data: authUserRes } = await admin.auth.admin.getUserById(String(profile.id));
-      authEmail = authUserRes.user?.email || (profile.reg_number ? toSyntheticStudentEmail(String(profile.reg_number)) : '');
+      const { data: authUserRes, error: authUserErr } = await admin.auth.admin.getUserById(String(profile.id));
+      if (authUserErr) {
+        throw new HttpError(503, 'Authentication service is temporarily unavailable. Please try again.');
+      }
+      authEmail =
+        normalizeEmail(authUserRes.user?.email) ||
+        (profile.reg_number ? toSyntheticStudentEmail(String(profile.reg_number)) : '');
     }
     if (!authEmail) {
       throw new HttpError(401, 'Invalid login credentials.');
@@ -699,6 +788,17 @@ export class SupabaseStore implements SchoolStore {
       password,
     });
     if (signInErr || !sessionRes.session) {
+      const rawMsg = (signInErr?.message || '').toLowerCase();
+      if (rawMsg.includes('email not confirmed')) {
+        throw new HttpError(403, 'This email address has not been confirmed yet. Contact the School Administrator.');
+      }
+      if (
+        (typeof signInErr?.status === 'number' && signInErr.status >= 500) ||
+        rawMsg.includes('invalid api key') ||
+        rawMsg.includes('fetch failed')
+      ) {
+        throw new HttpError(503, 'Authentication service is temporarily unavailable. Please check Supabase configuration and try again.');
+      }
       throw new HttpError(401, 'Invalid login credentials.');
     }
 
@@ -723,19 +823,23 @@ export class SupabaseStore implements SchoolStore {
     password?: string;
   }): Promise<{ message: string }> {
     const cleanName = typeof payload.full_name === 'string' ? payload.full_name.trim() : '';
-    const cleanEmail = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+    const cleanEmail = normalizeEmail(payload.email);
     const cleanPhone = typeof payload.phone === 'string' ? payload.phone.trim() : '';
     const rawPassword = typeof payload.password === 'string' ? payload.password : '';
 
-    if (cleanName.length < 3 || !cleanEmail.includes('@') || cleanPhone.length < 7 || rawPassword.length < 8) {
+    if (cleanName.length < 3 || !isValidEmailAddress(cleanEmail) || cleanPhone.length < 7 || rawPassword.length < 8) {
       throw new HttpError(
         400,
-        'Please enter your full name, valid email, phone number, and a password of at least 8 characters.'
+        'Please enter your full name, valid email address, phone number, and a password of at least 8 characters.'
       );
     }
 
     const admin = getSupabaseAdmin();
-    const { data: existing } = await admin.from('profiles').select('id').ilike('email', cleanEmail).maybeSingle();
+    const { data: existing } = await admin
+      .from('profiles')
+      .select('id')
+      .ilike('email', escapePostgrestLike(cleanEmail))
+      .maybeSingle();
     if (existing) {
       throw new HttpError(409, 'An account with this email address already exists.');
     }
@@ -792,12 +896,15 @@ export class SupabaseStore implements SchoolStore {
     const { data, error } = await admin.auth.getUser(token);
     if (error || !data.user) return null;
 
-    const { data: profile } = await admin
+    const { data: profile, error: profErr } = await admin
       .from('profiles')
       .select('id, email, reg_number, full_name, phone, role, status, must_change_password')
       .eq('id', data.user.id)
       .maybeSingle();
 
+    if (profErr) {
+      throw new HttpError(503, 'Unable to verify account profile permissions.');
+    }
     if (!profile || profile.status !== 'active') return null;
     return { user: mapProfileToAuthUser(profile) };
   }
@@ -1305,23 +1412,27 @@ export class SupabaseStore implements SchoolStore {
     payload: { full_name?: string; email?: string; phone?: string; role?: string; password?: string }
   ): Promise<{ id: string }> {
     const cleanName = typeof payload.full_name === 'string' ? payload.full_name.trim() : '';
-    const cleanEmail = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+    const cleanEmail = normalizeEmail(payload.email);
     const cleanPhone = typeof payload.phone === 'string' ? payload.phone.trim() : '';
     const allowedRoles = ['admin', 'principal', 'teacher', 'parent'];
 
     if (
       cleanName.length < 3 ||
-      !cleanEmail.includes('@') ||
+      !isValidEmailAddress(cleanEmail) ||
       !payload.role ||
       !allowedRoles.includes(payload.role) ||
       typeof payload.password !== 'string' ||
       payload.password.length < 8
     ) {
-      throw new HttpError(400, 'Valid name, email, role, and password (min 8 chars) are required.');
+      throw new HttpError(400, 'Valid name, email address, role, and password (min 8 chars) are required.');
     }
 
     const admin = getSupabaseAdmin();
-    const { data: existing } = await admin.from('profiles').select('id').ilike('email', cleanEmail).maybeSingle();
+    const { data: existing } = await admin
+      .from('profiles')
+      .select('id')
+      .ilike('email', escapePostgrestLike(cleanEmail))
+      .maybeSingle();
     if (existing) {
       throw new HttpError(409, 'Email already registered.');
     }

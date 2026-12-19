@@ -503,14 +503,14 @@ $$;
 
 -- Lock down execution of all new RPCs exclusively to service_role
 REVOKE ALL ON FUNCTION public.claim_super_admin_bootstrap(INTEGER) FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.complete_super_admin_bootstrap(UUID, TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.release_super_admin_bootstrap() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.complete_super_admin_bootstrap(UUID, TEXT, TEXT, TEXT, TEXT, INTEGER) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.release_super_admin_bootstrap(TEXT, INTEGER) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.consume_rate_limit(TEXT, INTEGER, INTEGER) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.replace_grading_scales(JSONB) FROM PUBLIC, anon, authenticated;
 
 GRANT EXECUTE ON FUNCTION public.claim_super_admin_bootstrap(INTEGER) TO service_role;
-GRANT EXECUTE ON FUNCTION public.complete_super_admin_bootstrap(UUID, TEXT, TEXT, TEXT) TO service_role;
-GRANT EXECUTE ON FUNCTION public.release_super_admin_bootstrap() TO service_role;
+GRANT EXECUTE ON FUNCTION public.complete_super_admin_bootstrap(UUID, TEXT, TEXT, TEXT, TEXT, INTEGER) TO service_role;
+GRANT EXECUTE ON FUNCTION public.release_super_admin_bootstrap(TEXT, INTEGER) TO service_role;
 GRANT EXECUTE ON FUNCTION public.consume_rate_limit(TEXT, INTEGER, INTEGER) TO service_role;
 GRANT EXECUTE ON FUNCTION public.replace_grading_scales(JSONB) TO service_role;
 

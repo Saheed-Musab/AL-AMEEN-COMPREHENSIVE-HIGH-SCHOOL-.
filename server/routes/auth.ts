@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import type { AuthenticatedRequest } from '../auth.ts';
 import { createDistributedRateLimit } from '../rateLimit.ts';
+import { clearSessionCookie, extractSessionToken, setSessionCookie } from '../sessionCookie.ts';
 import { getStore, handleRouteError, requireStoreAuth } from '../store/index.ts';
 
 export const authRouter = Router();
@@ -27,6 +28,7 @@ const teacherRegisterRateLimit = createDistributedRateLimit({
 });
 
 authRouter.get('/status', async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   try {
     const status = await getStore().getAuthStatus();
     res.json(status);
@@ -36,8 +38,10 @@ authRouter.get('/status', async (_req, res) => {
 });
 
 authRouter.post('/bootstrap-admin', bootstrapRateLimit, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   try {
     const result = await getStore().bootstrapAdmin(req.body || {});
+    setSessionCookie(req, res, result.token);
     res.status(201).json(result);
   } catch (err) {
     handleRouteError(res, err);
@@ -45,11 +49,13 @@ authRouter.post('/bootstrap-admin', bootstrapRateLimit, async (req, res) => {
 });
 
 authRouter.post('/login', loginRateLimit, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   try {
     const { identifier, password } = req.body || {};
     const cleanId = typeof identifier === 'string' ? identifier.trim() : '';
     const rawPassword = typeof password === 'string' ? password : '';
     const result = await getStore().login(cleanId, rawPassword);
+    setSessionCookie(req, res, result.token);
     res.json(result);
   } catch (err) {
     handleRouteError(res, err);
@@ -66,16 +72,20 @@ authRouter.post('/teacher-register', teacherRegisterRateLimit, async (req, res) 
 });
 
 authRouter.post('/logout', requireStoreAuth, async (req: AuthenticatedRequest, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   try {
-    const token = (req.headers.authorization || '').slice(7).trim();
+    const token = extractSessionToken(req)?.token || '';
     await getStore().logout(token, req.tokenJti, req.tokenExp);
+    clearSessionCookie(req, res);
     res.json({ message: 'Signed out cleanly.' });
   } catch (err) {
+    clearSessionCookie(req, res);
     handleRouteError(res, err);
   }
 });
 
 authRouter.get('/me', requireStoreAuth, async (req: AuthenticatedRequest, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   try {
     const user = req.user!;
     const extra = await getStore().getCurrentUserExtras(user);

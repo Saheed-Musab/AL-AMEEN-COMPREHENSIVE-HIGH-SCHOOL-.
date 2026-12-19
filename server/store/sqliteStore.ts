@@ -16,6 +16,8 @@ import { HttpError, MAX_DIRECT_JSON_IMAGE_BYTES, MAX_IMAGE_BYTES, mimeTypeFromFi
 import { isProductionEnvironment } from '../supabase.ts';
 import { dispatchEnquiryEmail } from '../enquiryEmail.ts';
 import {
+  isValidEmailAddress,
+  normalizeEmail,
   timingSafeEqualStrings,
   validateGradingScales,
   validatePublicEnquiryPayload,
@@ -243,12 +245,19 @@ export class SqliteStore implements SchoolStore {
     return { id, message: 'Enquiry recorded successfully.' };
   }
 
-  async getAuthStatus(): Promise<{ needsAdminSetup: boolean; requiresBootstrapPasscode: boolean; mode: 'supabase' | 'sqlite' }> {
+  async getAuthStatus(): Promise<{
+    needsAdminSetup: boolean;
+    requiresBootstrapPasscode: boolean;
+    bootstrapCompleted: boolean;
+    mode: 'supabase' | 'sqlite';
+  }> {
     ensureSqlite();
     const configuredPasscode = (process.env.ADMIN_BOOTSTRAP_PASSCODE || '').trim();
+    const configured = hasConfiguredAdmin();
     return {
-      needsAdminSetup: !hasConfiguredAdmin(),
+      needsAdminSetup: !configured,
       requiresBootstrapPasscode: configuredPasscode.length > 0 || isProductionEnvironment(),
+      bootstrapCompleted: configured,
       mode: 'sqlite',
     };
   }
@@ -277,11 +286,11 @@ export class SqliteStore implements SchoolStore {
       }
 
       const cleanName = typeof payload.full_name === 'string' ? payload.full_name.trim() : '';
-      const cleanEmail = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+      const cleanEmail = normalizeEmail(payload.email);
       const cleanPhone = typeof payload.phone === 'string' ? payload.phone.trim() : '';
       const rawPassword = typeof payload.password === 'string' ? payload.password : '';
 
-      if (cleanName.length < 3 || !cleanEmail.includes('@') || rawPassword.length < 8) {
+      if (cleanName.length < 3 || !isValidEmailAddress(cleanEmail) || rawPassword.length < 8) {
         throw new HttpError(400, 'Provide a valid full name, email address, and password (minimum 8 characters).');
       }
 
@@ -292,7 +301,10 @@ export class SqliteStore implements SchoolStore {
       db.exec('BEGIN IMMEDIATE');
       try {
         if (hasConfiguredAdmin()) {
-          throw new HttpError(403, 'Initial administrator has already been configured.');
+          throw new HttpError(403, 'Initial administrator has already been configured.', {
+            code: 'BOOTSTRAP_ALREADY_COMPLETED',
+            bootstrapCompleted: true,
+          });
         }
         const existing = db.prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?)').get(cleanEmail);
         if (existing) {
@@ -329,19 +341,36 @@ export class SqliteStore implements SchoolStore {
 
   async login(identifier: string, password: string): Promise<{ token: string; user: AuthUser }> {
     ensureSqlite();
-    const cleanId = identifier.trim();
-    if (!cleanId || !password) {
+    const trimmedId = identifier.trim();
+    if (!trimmedId || !password) {
       throw new HttpError(400, 'Email or registration number and password are required.');
     }
 
-    const row = db
-      .prepare(
-        `SELECT id, email, reg_number, full_name, phone, role, status, password_hash, password_salt, must_change_password
-         FROM users
-         WHERE LOWER(email) = LOWER(?) OR UPPER(reg_number) = UPPER(?)
-         LIMIT 1`
-      )
-      .get(cleanId, cleanId) as (AuthUser & { password_hash: string; password_salt: string }) | undefined;
+    const isEmailAttempt = trimmedId.includes('@');
+    const cleanId = isEmailAttempt ? normalizeEmail(trimmedId) : trimmedId;
+    if (isEmailAttempt && !isValidEmailAddress(cleanId)) {
+      throw new HttpError(400, 'Please enter a valid email address.');
+    }
+
+    const row = (
+      isEmailAttempt
+        ? db
+            .prepare(
+              `SELECT id, email, reg_number, full_name, phone, role, status, password_hash, password_salt, must_change_password
+               FROM users
+               WHERE LOWER(email) = LOWER(?)
+               LIMIT 1`
+            )
+            .get(cleanId)
+        : db
+            .prepare(
+              `SELECT id, email, reg_number, full_name, phone, role, status, password_hash, password_salt, must_change_password
+               FROM users
+               WHERE UPPER(reg_number) = UPPER(?)
+               LIMIT 1`
+            )
+            .get(cleanId)
+    ) as (AuthUser & { password_hash: string; password_salt: string }) | undefined;
 
     if (!row || !verifyPassword(password, row.password_hash, row.password_salt)) {
       throw new HttpError(401, 'Invalid login credentials.');
@@ -385,14 +414,14 @@ export class SqliteStore implements SchoolStore {
   }): Promise<{ message: string }> {
     ensureSqlite();
     const cleanName = typeof payload.full_name === 'string' ? payload.full_name.trim() : '';
-    const cleanEmail = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+    const cleanEmail = normalizeEmail(payload.email);
     const cleanPhone = typeof payload.phone === 'string' ? payload.phone.trim() : '';
     const rawPassword = typeof payload.password === 'string' ? payload.password : '';
 
-    if (cleanName.length < 3 || !cleanEmail.includes('@') || cleanPhone.length < 7 || rawPassword.length < 8) {
+    if (cleanName.length < 3 || !isValidEmailAddress(cleanEmail) || cleanPhone.length < 7 || rawPassword.length < 8) {
       throw new HttpError(
         400,
-        'Please enter your full name, valid email, phone number, and a password of at least 8 characters.'
+        'Please enter your full name, valid email address, phone number, and a password of at least 8 characters.'
       );
     }
 
@@ -765,19 +794,19 @@ export class SqliteStore implements SchoolStore {
   ): Promise<{ id: string }> {
     ensureSqlite();
     const cleanName = typeof payload.full_name === 'string' ? payload.full_name.trim() : '';
-    const cleanEmail = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+    const cleanEmail = normalizeEmail(payload.email);
     const cleanPhone = typeof payload.phone === 'string' ? payload.phone.trim() : '';
     const allowedRoles = ['admin', 'principal', 'teacher', 'parent'];
 
     if (
       cleanName.length < 3 ||
-      !cleanEmail.includes('@') ||
+      !isValidEmailAddress(cleanEmail) ||
       !payload.role ||
       !allowedRoles.includes(payload.role) ||
       typeof payload.password !== 'string' ||
       payload.password.length < 8
     ) {
-      throw new HttpError(400, 'Valid name, email, role, and password (min 8 chars) are required.');
+      throw new HttpError(400, 'Valid name, email address, role, and password (min 8 chars) are required.');
     }
 
     if (payload.role === 'admin' && actor.role !== 'super_admin') {
