@@ -94,7 +94,7 @@ skuAiRouter.post('/', skuAiRateLimit, async (req, res) => {
       contents.push({ role: 'user', parts: [{ text: cleanMessage }] });
 
       const response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
+        model: 'gemini-3.5-flash-lite',
         contents,
         config: {
           systemInstruction: SYSTEM_INSTRUCTION,

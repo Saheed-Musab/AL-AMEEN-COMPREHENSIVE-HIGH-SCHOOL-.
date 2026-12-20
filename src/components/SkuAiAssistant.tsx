@@ -37,13 +37,18 @@ export function SkuAiAssistant() {
     }
   }, [messages, isOpen]);
 
+  const createMsgId = () =>
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : 'msg-' + Date.now() + '-' + Math.random().toString(36).slice(2, 9);
+
   const handleSend = async (textToSend?: string) => {
     const text = textToSend || input;
     if (!text.trim() || loading) return;
 
     const userMsgText = text.trim();
     const userMsg: Message = {
-      id: crypto.randomUUID(),
+      id: createMsgId(),
       role: 'user',
       text: userMsgText,
       time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
@@ -67,7 +72,7 @@ export function SkuAiAssistant() {
       }
 
       const botMsg: Message = {
-        id: crypto.randomUUID(),
+        id: createMsgId(),
         role: 'model',
         text: data.reply || "I'm sorry, I couldn't process that request right now.",
         time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
@@ -75,7 +80,7 @@ export function SkuAiAssistant() {
       setMessages((prev) => [...prev, botMsg]);
     } catch {
       const errorMsg: Message = {
-        id: crypto.randomUUID(),
+        id: createMsgId(),
         role: 'model',
         text: "I'm currently having trouble connecting to my assistant service. Please check your network connection or contact the school office directly.",
         time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
