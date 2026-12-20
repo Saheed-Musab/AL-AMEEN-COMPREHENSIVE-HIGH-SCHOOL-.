@@ -3,6 +3,7 @@ import { Navbar, type PublicPage } from './components/Navbar';
 import { Footer } from './components/Footer';
 import { AdmissionModal } from './components/AdmissionModal';
 import { SchoolCrest } from './components/SchoolCrest';
+import { SkuAiAssistant } from './components/SkuAiAssistant';
 import { PublicSite } from './pages/PublicSite';
 import { PortalAuth } from './pages/PortalAuth';
 import { AdminDashboard } from './pages/dashboards/AdminDashboard';
@@ -437,6 +438,7 @@ export default function App() {
         onClose={() => setAdmissionOpen(false)}
         whatsappNumber={bootstrap.content?.contact_info?.whatsapp_number || ''}
       />
+      <SkuAiAssistant />
     </div>
   );
 }

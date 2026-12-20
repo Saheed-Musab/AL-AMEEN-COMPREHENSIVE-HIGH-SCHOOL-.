@@ -4,6 +4,7 @@ import path from 'node:path';
 import { publicRouter } from './routes/public.ts';
 import { authRouter } from './routes/auth.ts';
 import { portalRouter } from './routes/portal.ts';
+import { skuAiRouter } from './routes/skuAi.ts';
 import {
   assertValidSupabaseSecretKey,
   getSupabaseConfig,
@@ -87,6 +88,7 @@ export function createApp(): express.Express {
   app.use('/api/public', publicRouter);
   app.use('/api/auth', authRouter);
   app.use('/api/portal', portalRouter);
+  app.use('/api/sku-ai', skuAiRouter);
 
   app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.parse.failed') {

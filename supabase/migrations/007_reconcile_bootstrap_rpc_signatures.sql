@@ -101,6 +101,60 @@ ALTER TABLE public.system_bootstrap_lock ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.system_bootstrap_lock FROM PUBLIC, anon, authenticated;
 GRANT ALL ON public.system_bootstrap_lock TO service_role;
 
+-- 1b. Unforgeable Auth-Trigger Stub Provenance Registry
+-- Records ONLY freshly inserted Auth-trigger default profile stubs (`handle_new_user`).
+-- No privileges are granted to PUBLIC, anon, authenticated, or service_role so
+-- application callers cannot forge stub provenance for existing pending accounts.
+CREATE TABLE IF NOT EXISTS public.auth_profile_stubs (
+  user_id UUID PRIMARY KEY REFERENCES public.profiles(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.clock_timestamp()
+);
+
+ALTER TABLE public.auth_profile_stubs ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.auth_profile_stubs FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.handle_new_user()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_inserted INTEGER := 0;
+BEGIN
+  INSERT INTO public.profiles (id, email, full_name, role, status)
+  VALUES (
+    NEW.id,
+    NEW.email,
+    COALESCE(
+      NULLIF(pg_catalog.btrim(COALESCE(NEW.raw_user_meta_data->>'full_name', '')), ''),
+      NULLIF(pg_catalog.split_part(COALESCE(NEW.email, ''), '@', 1), ''),
+      'Pending User'
+    ),
+    'student'::public.user_role,
+    'pending'::public.account_status
+  )
+  ON CONFLICT (id) DO NOTHING;
+
+  GET DIAGNOSTICS v_inserted = ROW_COUNT;
+  IF v_inserted = 1 THEN
+    INSERT INTO public.auth_profile_stubs (user_id)
+    VALUES (NEW.id)
+    ON CONFLICT (user_id) DO NOTHING;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+ALTER FUNCTION public.handle_new_user() OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.handle_new_user() FROM PUBLIC, anon, authenticated, service_role;
+
+DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
+CREATE TRIGGER on_auth_user_created
+  AFTER INSERT ON auth.users
+  FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
+
 -- Preserve existing completed state; mark completed only if an active admin already exists
 INSERT INTO public.system_bootstrap_lock (id, status, claimed_at, claim_token_hash, completed_by)
 SELECT
@@ -225,7 +279,7 @@ BEGIN
       v_token_hash TEXT;
       v_lease_secs INTEGER;
     BEGIN
-      PERFORM pg_advisory_xact_lock(hashtext('al_ameen_super_admin_bootstrap'));
+      PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('al_ameen_super_admin_bootstrap'));
 
       SELECT EXISTS (
         SELECT 1 FROM public.profiles
@@ -235,10 +289,10 @@ BEGIN
 
       IF v_has_admin THEN
         INSERT INTO public.system_bootstrap_lock (id, status, claimed_at, claim_token_hash)
-        VALUES (1, 'completed', NOW(), NULL)
+        VALUES (1, 'completed', pg_catalog.clock_timestamp(), NULL)
         ON CONFLICT (id) DO UPDATE SET
           status = 'completed',
-          claimed_at = COALESCE(public.system_bootstrap_lock.claimed_at, NOW()),
+          claimed_at = COALESCE(public.system_bootstrap_lock.claimed_at, pg_catalog.clock_timestamp()),
           claim_token_hash = NULL;
         RETURN NULL;
       END IF;
@@ -260,16 +314,16 @@ BEGIN
 
       IF v_lock.status = 'in_progress'
          AND v_lock.claimed_at IS NOT NULL
-         AND v_lock.claimed_at > NOW() - make_interval(secs => v_lease_secs) THEN
+         AND v_lock.claimed_at > pg_catalog.clock_timestamp() - pg_catalog.make_interval(secs => v_lease_secs) THEN
         RETURN NULL;
       END IF;
 
-      v_raw_token := encode(%s, 'hex');
-      v_token_hash := encode(%s(v_raw_token, 'sha256'::text), 'hex');
+      v_raw_token := pg_catalog.encode(%s, 'hex');
+      v_token_hash := pg_catalog.encode(%s(v_raw_token, 'sha256'::text), 'hex');
 
       UPDATE public.system_bootstrap_lock
       SET status = 'in_progress',
-          claimed_at = NOW(),
+          claimed_at = pg_catalog.clock_timestamp(),
           claim_token_hash = v_token_hash,
           completed_by = NULL
       WHERE id = 1;
@@ -300,19 +354,24 @@ BEGIN
       v_auth_email TEXT;
       v_existing_role public.user_role;
       v_existing_status public.account_status;
+      v_existing_reg TEXT;
+      v_existing_phone TEXT;
+      v_existing_mcp BOOLEAN;
+      v_stub_user_id UUID;
       v_profile public.profiles%%ROWTYPE;
       v_provided_hash TEXT;
       v_lease_secs INTEGER;
     BEGIN
-      PERFORM pg_advisory_xact_lock(hashtext('al_ameen_super_admin_bootstrap'));
+      PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('al_ameen_super_admin_bootstrap'));
 
       IF p_user_id IS NULL
-         OR char_length(trim(COALESCE(p_email, ''))) < 3
-         OR position('@' IN trim(p_email)) <= 1
-         OR char_length(trim(COALESCE(p_full_name, ''))) < 3
+         OR pg_catalog.char_length(pg_catalog.btrim(COALESCE(p_email, ''))) < 3
+         OR pg_catalog.strpos(pg_catalog.btrim(COALESCE(p_email, '')), '@') <= 1
+         OR pg_catalog.char_length(pg_catalog.btrim(COALESCE(p_full_name, ''))) < 3
          OR p_claim_token IS NULL
-         OR char_length(trim(p_claim_token)) = 0 THEN
-        RAISE EXCEPTION 'Valid administrator ID, email, full name, and claim token are required.';
+         OR pg_catalog.char_length(pg_catalog.btrim(p_claim_token)) = 0 THEN
+        RAISE EXCEPTION 'Valid administrator ID, email, full name, and claim token are required.'
+          USING ERRCODE = '22023';
       END IF;
 
       SELECT * INTO v_lock
@@ -324,13 +383,13 @@ BEGIN
         RAISE EXCEPTION 'Initial administrator bootstrap lock is not active or has already completed.';
       END IF;
 
-      v_provided_hash := encode(%s(trim(p_claim_token), 'sha256'::text), 'hex');
+      v_provided_hash := pg_catalog.encode(%s(pg_catalog.btrim(p_claim_token), 'sha256'::text), 'hex');
       IF v_lock.claim_token_hash IS DISTINCT FROM v_provided_hash THEN
         RAISE EXCEPTION 'Invalid or superseded bootstrap claim token.';
       END IF;
 
       v_lease_secs := GREATEST(10, COALESCE(p_lease_seconds, 120));
-      IF v_lock.claimed_at IS NULL OR v_lock.claimed_at < NOW() - make_interval(secs => v_lease_secs) THEN
+      IF v_lock.claimed_at IS NULL OR v_lock.claimed_at < pg_catalog.clock_timestamp() - pg_catalog.make_interval(secs => v_lease_secs) THEN
         RAISE EXCEPTION 'Bootstrap claim lease has expired.';
       END IF;
 
@@ -345,63 +404,71 @@ BEGIN
         RAISE EXCEPTION 'Initial administrator has already been configured.';
       END IF;
 
-      SELECT lower(trim(COALESCE(u.email, ''))) INTO v_auth_email
+      SELECT pg_catalog.lower(pg_catalog.btrim(COALESCE(u.email, ''))) INTO v_auth_email
       FROM auth.users u
       WHERE u.id = p_user_id;
 
-      IF NOT FOUND OR v_auth_email = '' OR v_auth_email IS DISTINCT FROM lower(trim(COALESCE(p_email, ''))) THEN
+      IF NOT FOUND OR v_auth_email = '' OR v_auth_email IS DISTINCT FROM pg_catalog.lower(pg_catalog.btrim(COALESCE(p_email, ''))) THEN
         RAISE EXCEPTION 'Supabase Auth user ID and email do not match the intended account.';
       END IF;
 
-      SELECT p.role, p.status INTO v_existing_role, v_existing_status
+      SELECT p.role, p.status, p.reg_number, p.phone, p.must_change_password
+      INTO v_existing_role, v_existing_status, v_existing_reg, v_existing_phone, v_existing_mcp
       FROM public.profiles p
       WHERE p.id = p_user_id
       FOR UPDATE;
 
-      IF FOUND AND (
-        v_existing_role IS DISTINCT FROM 'student'::public.user_role
-        OR v_existing_status IS DISTINCT FROM 'pending'::public.account_status
-      ) THEN
-        RAISE EXCEPTION 'Existing user accounts cannot be promoted during initial administrator bootstrap.';
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Existing or unverified Auth accounts cannot be promoted during initial administrator bootstrap: missing profile stub.'
+          USING ERRCODE = '23505';
       END IF;
 
-      INSERT INTO public.profiles (
-        id,
-        email,
-        full_name,
-        phone,
-        role,
-        status,
-        must_change_password
-      )
-      VALUES (
-        p_user_id,
-        lower(trim(p_email)),
-        trim(p_full_name),
-        NULLIF(trim(COALESCE(p_phone, '')), ''),
-        'super_admin'::public.user_role,
-        'active'::public.account_status,
-        FALSE
-      )
-      ON CONFLICT (id) DO UPDATE SET
-        email = EXCLUDED.email,
-        full_name = EXCLUDED.full_name,
-        phone = EXCLUDED.phone,
-        role = 'super_admin'::public.user_role,
-        status = 'active'::public.account_status,
-        must_change_password = FALSE,
-        updated_at = NOW()
+      IF v_existing_role IS DISTINCT FROM 'student'::public.user_role
+         OR v_existing_status IS DISTINCT FROM 'pending'::public.account_status
+         OR v_existing_reg IS NOT NULL
+         OR v_existing_phone IS NOT NULL
+         OR v_existing_mcp IS TRUE
+         OR EXISTS (SELECT 1 FROM public.student_profiles sp WHERE sp.user_id = p_user_id)
+         OR EXISTS (SELECT 1 FROM public.teacher_assignments ta WHERE ta.teacher_user_id = p_user_id)
+         OR EXISTS (SELECT 1 FROM public.parent_links pl WHERE pl.parent_user_id = p_user_id) THEN
+        RAISE EXCEPTION 'Existing user accounts cannot be promoted during initial administrator bootstrap.'
+          USING ERRCODE = '23505';
+      END IF;
+
+      DELETE FROM public.auth_profile_stubs s
+      WHERE s.user_id = p_user_id
+      RETURNING s.user_id INTO v_stub_user_id;
+
+      IF v_stub_user_id IS NULL THEN
+        RAISE EXCEPTION 'Existing user accounts cannot be promoted during initial administrator bootstrap: missing Auth-trigger stub provenance.'
+          USING ERRCODE = '23505';
+      END IF;
+
+      UPDATE public.profiles
+      SET email = pg_catalog.lower(pg_catalog.btrim(p_email)),
+          full_name = pg_catalog.btrim(p_full_name),
+          phone = NULLIF(pg_catalog.btrim(COALESCE(p_phone, '')), ''),
+          role = 'super_admin'::public.user_role,
+          status = 'active'::public.account_status,
+          must_change_password = FALSE,
+          updated_at = pg_catalog.clock_timestamp()
+      WHERE id = p_user_id
       RETURNING * INTO v_profile;
 
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Existing or unverified Auth accounts cannot be promoted during initial administrator bootstrap.'
+          USING ERRCODE = '23505';
+      END IF;
+
       INSERT INTO public.system_bootstrap_lock (id, status, claimed_at, claim_token_hash, completed_by)
-      VALUES (1, 'completed', NOW(), NULL, p_user_id)
+      VALUES (1, 'completed', pg_catalog.clock_timestamp(), NULL, p_user_id)
       ON CONFLICT (id) DO UPDATE SET
         status = 'completed',
-        claimed_at = NOW(),
+        claimed_at = pg_catalog.clock_timestamp(),
         claim_token_hash = NULL,
         completed_by = p_user_id;
 
-      RETURN jsonb_build_object(
+      RETURN pg_catalog.jsonb_build_object(
         'id', v_profile.id,
         'email', v_profile.email,
         'reg_number', v_profile.reg_number,
@@ -432,9 +499,9 @@ BEGIN
       v_provided_hash TEXT;
       v_lease_secs INTEGER;
     BEGIN
-      PERFORM pg_advisory_xact_lock(hashtext('al_ameen_super_admin_bootstrap'));
+      PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('al_ameen_super_admin_bootstrap'));
 
-      IF p_claim_token IS NULL OR char_length(trim(p_claim_token)) = 0 THEN
+      IF p_claim_token IS NULL OR pg_catalog.char_length(pg_catalog.btrim(p_claim_token)) = 0 THEN
         RETURN;
       END IF;
 
@@ -447,13 +514,13 @@ BEGIN
         RETURN;
       END IF;
 
-      v_provided_hash := encode(%s(trim(p_claim_token), 'sha256'::text), 'hex');
+      v_provided_hash := pg_catalog.encode(%s(pg_catalog.btrim(p_claim_token), 'sha256'::text), 'hex');
       IF v_lock.claim_token_hash IS DISTINCT FROM v_provided_hash THEN
         RETURN;
       END IF;
 
       v_lease_secs := GREATEST(10, COALESCE(p_lease_seconds, 120));
-      IF v_lock.claimed_at IS NULL OR v_lock.claimed_at < NOW() - make_interval(secs => v_lease_secs) THEN
+      IF v_lock.claimed_at IS NULL OR v_lock.claimed_at < pg_catalog.clock_timestamp() - pg_catalog.make_interval(secs => v_lease_secs) THEN
         -- Lease missing or expired; do not release active ownership belonging to a newer claimant
         RETURN;
       END IF;
@@ -511,6 +578,30 @@ BEGIN
         v_name, v_count;
     END IF;
   END LOOP;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relname = 'auth_profile_stubs'
+      AND c.relrowsecurity IS TRUE
+  ) THEN
+    RAISE EXCEPTION 'Migration 007 invariant failed: public.auth_profile_stubs must exist with RLS enabled.';
+  END IF;
+
+  IF pg_catalog.has_table_privilege('service_role', 'public.auth_profile_stubs', 'SELECT')
+     OR pg_catalog.has_table_privilege('service_role', 'public.auth_profile_stubs', 'INSERT')
+     OR pg_catalog.has_table_privilege('service_role', 'public.auth_profile_stubs', 'UPDATE')
+     OR pg_catalog.has_table_privilege('service_role', 'public.auth_profile_stubs', 'DELETE')
+     OR pg_catalog.has_table_privilege('authenticated', 'public.auth_profile_stubs', 'SELECT')
+     OR pg_catalog.has_table_privilege('authenticated', 'public.auth_profile_stubs', 'INSERT')
+     OR pg_catalog.has_table_privilege('authenticated', 'public.auth_profile_stubs', 'UPDATE')
+     OR pg_catalog.has_table_privilege('authenticated', 'public.auth_profile_stubs', 'DELETE')
+     OR pg_catalog.has_table_privilege('anon', 'public.auth_profile_stubs', 'SELECT')
+     OR pg_catalog.has_table_privilege('anon', 'public.auth_profile_stubs', 'INSERT') THEN
+    RAISE EXCEPTION 'Migration 007 invariant failed: public.auth_profile_stubs must not grant direct table privileges.';
+  END IF;
 END;
 $$;
 

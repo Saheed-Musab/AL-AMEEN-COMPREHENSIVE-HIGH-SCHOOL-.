@@ -54,6 +54,450 @@ async function withBootstrapMutex<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+interface SupabaseErrorLike {
+  code?: string;
+  message?: string;
+  details?: string;
+  hint?: string;
+  status?: number;
+  name?: string;
+  cause?: unknown;
+}
+
+function collectErrorText(err: unknown): { code: string; status: number | undefined; text: string } {
+  if (!err || typeof err !== 'object') {
+    return { code: '', status: undefined, text: typeof err === 'string' ? err : '' };
+  }
+  const e = err as SupabaseErrorLike;
+  const parts = [e.name, e.message, e.details, e.hint];
+  let nestedCode = e.code || '';
+  if (e.cause && typeof e.cause === 'object') {
+    const c = e.cause as SupabaseErrorLike;
+    parts.push(c.name, c.message, c.details);
+    if (!nestedCode && c.code) nestedCode = c.code;
+  }
+  return {
+    code: nestedCode,
+    status: typeof e.status === 'number' ? e.status : undefined,
+    text: parts.filter((p): p is string => typeof p === 'string' && p.length > 0).join(' | '),
+  };
+}
+
+function isMissingRpcError(err: SupabaseErrorLike | null | undefined): boolean {
+  if (!err) return false;
+  const { code, text } = collectErrorText(err);
+  return code === 'PGRST202' || code === '42883' || /could not find the function/i.test(text);
+}
+
+function isSchemaOrTableMissingError(err: SupabaseErrorLike | null | undefined): boolean {
+  if (!err) return false;
+  const { code, text } = collectErrorText(err);
+  return code === 'PGRST205' || code === '42P01' || /schema cache/i.test(text);
+}
+
+const NETWORK_OR_TIMEOUT_PATTERN =
+  /fetch failed|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ECONNRESET|ECONNABORTED|EPIPE|EAI_AGAIN|UND_ERR_|AbortError|TimeoutError|socket hang up|other side closed|timed out|timeout|aborted|network|connection terminated|service unavailable|database is starting|too many connections|bad gateway|gateway timeout|invalid api key/i;
+
+function isDatabaseServiceUnavailableError(err: SupabaseErrorLike | null | undefined): boolean {
+  if (!err) return false;
+  if (isMissingRpcError(err) || isSchemaOrTableMissingError(err)) return true;
+  const { code, status, text } = collectErrorText(err);
+  if (code.startsWith('PGRST0') || /^(08|53|57)/.test(code)) return true;
+  if (typeof status === 'number' && status >= 500) return true;
+  return NETWORK_OR_TIMEOUT_PATTERN.test(text);
+}
+
+function isAuthServiceUnavailableError(err: SupabaseErrorLike | null | undefined): boolean {
+  if (!err) return false;
+  const { code, status, text } = collectErrorText(err);
+  if (typeof status === 'number' && status >= 500) return true;
+  if (/^(ECONN|ETIMEDOUT|ENOTFOUND|EPIPE|EAI_AGAIN|UND_ERR_)/i.test(code)) return true;
+  return NETWORK_OR_TIMEOUT_PATTERN.test(text);
+}
+
+function isAuthDuplicateUserError(err: SupabaseErrorLike | null | undefined): boolean {
+  if (!err) return false;
+  const { status, text } = collectErrorText(err);
+  return (
+    status === 422 ||
+    status === 409 ||
+    /already been registered|already exists|duplicate|email.*taken/i.test(text)
+  );
+}
+
+function isDefinitePreCommitRpcError(err: SupabaseErrorLike | null | undefined): boolean {
+  if (!err) return false;
+  const { code, status } = collectErrorText(err);
+  // HTTP 502/504 gateway timeouts or transport disconnects without a structured DB/PostgREST code are ambiguous
+  if (typeof status === 'number' && (status === 502 || status === 504)) {
+    return false;
+  }
+  if (
+    code === 'PGRST202' ||
+    code === 'PGRST205' ||
+    code === 'PGRST001' ||
+    code === '42883' ||
+    code === '42501' ||
+    code === '42P01' ||
+    code === 'P0001' ||
+    code === 'P0002' ||
+    code === '22023' ||
+    code === '23505' ||
+    code === '23503' ||
+    code === '23514' ||
+    code === 'XX000'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function mapThrownExceptionToHttpError(
+  err: unknown,
+  fallbackMessage: string,
+  rpcName?: string
+): HttpError {
+  if (err instanceof HttpError) return err;
+  const errObj =
+    err && typeof err === 'object'
+      ? (err as SupabaseErrorLike)
+      : { message: typeof err === 'string' ? err : fallbackMessage };
+  if (isMissingRpcError(errObj)) {
+    return new HttpError(
+      503,
+      rpcName
+        ? `Required database security RPC (${rpcName}) is not available. Ensure required migrations are applied.`
+        : 'Required database security RPC is not available. Ensure required migrations are applied.'
+    );
+  }
+  if (isDatabaseServiceUnavailableError(errObj) || isAuthServiceUnavailableError(errObj)) {
+    return new HttpError(
+      503,
+      formatSupabaseError(errObj, 'Service is temporarily unavailable. Please try again.')
+    );
+  }
+  return new HttpError(500, errObj.message || fallbackMessage);
+}
+
+function mapAdminRpcError(
+  err: SupabaseErrorLike | null | undefined,
+  rpcName: string,
+  migrationLabel = 'Migration 009'
+): HttpError {
+  const code = err?.code || '';
+  const msg = err?.message || 'Unable to complete administrator account operation.';
+  if (isMissingRpcError(err)) {
+    return new HttpError(
+      503,
+      `Required database security RPC (${rpcName}) is not installed yet. Apply ${migrationLabel} before performing this operation.`
+    );
+  }
+  if (isDatabaseServiceUnavailableError(err)) {
+    return new HttpError(
+      503,
+      formatSupabaseError(err, 'Database service is temporarily unavailable. Please try again.')
+    );
+  }
+  if (code === '42501') {
+    if (/permission denied for (function|table|schema|relation|sequence)/i.test(msg)) {
+      return new HttpError(503, formatSupabaseError(err, `Database privilege configuration is incomplete for ${rpcName}.`));
+    }
+    return new HttpError(403, msg);
+  }
+  if (code === 'P0002') {
+    return new HttpError(404, msg);
+  }
+  if (code === '23505') {
+    return new HttpError(409, msg);
+  }
+  if (code === '22023' || code === 'P0001') {
+    return new HttpError(400, msg);
+  }
+  return new HttpError(500, formatSupabaseError(err, msg));
+}
+
+function isSafeToCleanupNewAuthUser(
+  err: { code?: string; message?: string } | null | undefined,
+  allowRegNumberConflict = false
+): boolean {
+  if (!err) return true;
+  const code = err.code || '';
+  const msg = err.message || '';
+  // Never delete an Auth user if the error indicates p_new_user_id belongs to an existing, unverified, or provenance-lacking account
+  if (/cannot be overwritten|cannot be promoted|cannot be converted|already linked|already registered|missing profile|provenance/i.test(msg)) {
+    return false;
+  }
+  if (code === '23505') {
+    return allowRegNumberConflict && /^Registration number .* already exists\.?$/i.test(msg);
+  }
+  if (/already exists/i.test(msg)) {
+    return allowRegNumberConflict && /^Registration number .* already exists\.?$/i.test(msg);
+  }
+  return true;
+}
+
+async function createAuthUserSafely(
+  admin: ReturnType<typeof getSupabaseAdmin>,
+  params: Parameters<ReturnType<typeof getSupabaseAdmin>['auth']['admin']['createUser']>[0],
+  contextLabel: string,
+  auditContext?: {
+    actorUserId?: string | null;
+    actorName?: string;
+    actorRole?: string;
+    targetHint?: string;
+  }
+): Promise<{
+  user: { id: string; email?: string | null } | null;
+  duplicateError: SupabaseErrorLike | null;
+  validationError: SupabaseErrorLike | null;
+}> {
+  const recordCreateTimeoutAudit = async (msg: string) => {
+    console.error(`[AuthCreate:${contextLabel}] Auth createUser transport/timeout/5xx error:`, msg);
+    // Record best-effort reconciliation hint because GoTrue may have committed just before the timeout/5xx;
+    // never attempt email-based deletion because pre-existing Auth accounts must never be touched.
+    try {
+      await admin.from('audit_logs').insert({
+        id: crypto.randomUUID(),
+        actor_user_id: auditContext?.actorUserId ?? null,
+        actor_name: auditContext?.actorName || 'system',
+        actor_role: auditContext?.actorRole || 'system',
+        action: 'AUTH_CREATE_TIMEOUT_RECONCILIATION',
+        entity_type: 'auth_user',
+        entity_id: auditContext?.targetHint || 'unconfirmed',
+        details: `Context: ${contextLabel}; createUser failed with transport/timeout error (${msg.slice(0, 140)}). Verify Supabase Auth before retrying if an email conflict occurs.`,
+      });
+    } catch {
+      // Never mask the primary 503 error
+    }
+  };
+
+  try {
+    const { data, error } = await admin.auth.admin.createUser(params);
+    if (!error && data?.user) {
+      return { user: data.user, duplicateError: null, validationError: null };
+    }
+    const errLike = (error || { message: 'Unable to create authentication account.' }) as SupabaseErrorLike;
+    if (isAuthServiceUnavailableError(errLike)) {
+      const msg = collectErrorText(errLike).text || 'Authentication request failed or timed out.';
+      await recordCreateTimeoutAudit(msg);
+      throw new HttpError(503, 'Authentication service is temporarily unavailable. Please try again.');
+    }
+    if (isAuthDuplicateUserError(errLike)) {
+      return { user: null, duplicateError: errLike, validationError: null };
+    }
+    return { user: null, duplicateError: null, validationError: errLike };
+  } catch (thrownErr) {
+    if (thrownErr instanceof HttpError) {
+      throw thrownErr;
+    }
+    const errLike =
+      thrownErr && typeof thrownErr === 'object'
+        ? (thrownErr as SupabaseErrorLike)
+        : { message: String(thrownErr) };
+    if (isAuthDuplicateUserError(errLike)) {
+      return { user: null, duplicateError: errLike, validationError: null };
+    }
+    const msg = collectErrorText(errLike).text || 'Authentication request failed or timed out.';
+    await recordCreateTimeoutAudit(msg);
+    throw new HttpError(503, 'Authentication service is temporarily unavailable. Please try again.');
+  }
+}
+
+type RpcCommitCheckContext =
+  | { kind: 'bootstrap'; userId: string }
+  | { kind: 'staff'; userId: string }
+  | { kind: 'student'; userId: string }
+  | { kind: 'teacher'; userId: string };
+
+async function verifyRpcOutcomeBeforeCleanup(
+  admin: ReturnType<typeof getSupabaseAdmin>,
+  ctx: RpcCommitCheckContext
+): Promise<'committed' | 'uncommitted' | 'unknown'> {
+  try {
+    const { data: profile, error: profErr } = await admin
+      .from('profiles')
+      .select('id, role, status, reg_number')
+      .eq('id', ctx.userId)
+      .maybeSingle();
+    if (profErr) {
+      return 'unknown';
+    }
+
+    if (ctx.kind === 'bootstrap') {
+      const { data: lockRow, error: lockErr } = await admin
+        .from('system_bootstrap_lock')
+        .select('status, completed_by')
+        .eq('id', 1)
+        .maybeSingle();
+      if (lockErr) {
+        return 'unknown';
+      }
+      if (
+        (profile && (profile.role === 'super_admin' || profile.role === 'admin') && profile.status === 'active') ||
+        lockRow?.status === 'completed'
+      ) {
+        return 'committed';
+      }
+      return 'uncommitted';
+    }
+
+    if (ctx.kind === 'staff') {
+      if (profile && (profile.role !== 'student' || profile.status !== 'pending')) {
+        return 'committed';
+      }
+      return 'uncommitted';
+    }
+
+    if (ctx.kind === 'teacher') {
+      if (profile && (profile.role === 'teacher' || profile.role !== 'student' || profile.status !== 'pending')) {
+        return 'committed';
+      }
+      return 'uncommitted';
+    }
+
+    // Student flow: check both profiles and student_profiles (without .maybeSingle() on student_profiles
+    // for broad compatibility with array-returning endpoints/mocks)
+    const { data: spRows, error: spErr } = await admin
+      .from('student_profiles')
+      .select('id, user_id, reg_number')
+      .eq('user_id', ctx.userId);
+    if (spErr) {
+      return 'unknown';
+    }
+    const hasStudentRow = Array.isArray(spRows)
+      ? spRows.some((r) => String((r as { user_id?: unknown }).user_id || '') === ctx.userId)
+      : false;
+    if (hasStudentRow || (profile && (profile.status !== 'pending' || Boolean(profile.reg_number)))) {
+      return 'committed';
+    }
+    return 'uncommitted';
+  } catch {
+    return 'unknown';
+  }
+}
+
+async function cleanupNewAuthUserSafely(
+  admin: ReturnType<typeof getSupabaseAdmin>,
+  userId: string,
+  contextLabel: string,
+  auditContext?: {
+    actorUserId?: string | null;
+    actorName?: string;
+    actorRole?: string;
+  }
+): Promise<boolean> {
+  const MAX_ATTEMPTS = 3;
+  let lastErrorMsg = '';
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    try {
+      const { error } = await admin.auth.admin.deleteUser(userId);
+      if (!error) {
+        return true;
+      }
+      const errStatus = (error as { status?: number }).status;
+      const errMsg = error.message || 'Unknown Auth deletion error';
+      if (errStatus === 404 || /user not found/i.test(errMsg)) {
+        return true;
+      }
+      lastErrorMsg = errMsg;
+      console.error(
+        `[AuthCleanup:${contextLabel}] Attempt ${attempt}/${MAX_ATTEMPTS} failed to clean up newly created Auth user ${userId}:`,
+        errMsg
+      );
+    } catch (cleanupErr) {
+      lastErrorMsg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+      console.error(
+        `[AuthCleanup:${contextLabel}] Attempt ${attempt}/${MAX_ATTEMPTS} exception while cleaning up newly created Auth user ${userId}:`,
+        lastErrorMsg
+      );
+    }
+
+    if (attempt < MAX_ATTEMPTS) {
+      const delayMs = 40 * Math.pow(2, attempt - 1);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+
+  // Persist a non-sensitive recovery record so administrators can clear orphaned Auth users manually if retries fail
+  try {
+    await admin.from('audit_logs').insert({
+      id: crypto.randomUUID(),
+      actor_user_id: auditContext?.actorUserId ?? null,
+      actor_name: auditContext?.actorName || 'system',
+      actor_role: auditContext?.actorRole || 'system',
+      action: 'AUTH_ORPHAN_CLEANUP_FAILED',
+      entity_type: 'auth_user',
+      entity_id: userId,
+      details: `Context: ${contextLabel}; orphaned Auth user could not be automatically deleted (${lastErrorMsg.slice(0, 160)}). Login remains blocked while profile is pending or absent; delete manually in Supabase Auth if needed.`,
+    });
+  } catch {
+    // Never allow fallback recovery logging to mask the primary error
+  }
+  return false;
+}
+
+async function resolveAmbiguousCleanupSafely(
+  admin: ReturnType<typeof getSupabaseAdmin>,
+  ctx: RpcCommitCheckContext,
+  contextLabel: string,
+  definitePreCommitFailure: boolean,
+  safeToCleanupFlag: boolean,
+  auditContext?: {
+    actorUserId?: string | null;
+    actorName?: string;
+    actorRole?: string;
+  }
+): Promise<'cleaned' | 'committed' | 'preserved_unknown' | 'skipped'> {
+  if (!safeToCleanupFlag) {
+    return 'skipped';
+  }
+  if (definitePreCommitFailure) {
+    await cleanupNewAuthUserSafely(admin, ctx.userId, contextLabel, auditContext);
+    return 'cleaned';
+  }
+  // Ambiguous RPC outcome (e.g., socket drop / timeout / post-commit failure):
+  // verify PostgreSQL state before ever calling deleteUser() so ON DELETE CASCADE
+  // cannot destroy a committed profile.
+  const dbOutcome = await verifyRpcOutcomeBeforeCleanup(admin, ctx);
+  if (dbOutcome === 'uncommitted') {
+    await cleanupNewAuthUserSafely(admin, ctx.userId, contextLabel, auditContext);
+    return 'cleaned';
+  }
+  if (dbOutcome === 'committed') {
+    try {
+      await admin.from('audit_logs').insert({
+        id: crypto.randomUUID(),
+        actor_user_id: auditContext?.actorUserId ?? null,
+        actor_name: auditContext?.actorName || 'system',
+        actor_role: auditContext?.actorRole || 'system',
+        action: 'AUTH_COMMIT_OUTCOME_UNCONFIRMED',
+        entity_type: 'auth_user',
+        entity_id: ctx.userId,
+        details: `Context: ${contextLabel}; RPC response failed or timed out, but database verification confirmed the profile committed. Preserved Auth user and profile.`,
+      });
+    } catch {
+      // Never mask the primary error
+    }
+    return 'committed';
+  }
+  try {
+    await admin.from('audit_logs').insert({
+      id: crypto.randomUUID(),
+      actor_user_id: auditContext?.actorUserId ?? null,
+      actor_name: auditContext?.actorName || 'system',
+      actor_role: auditContext?.actorRole || 'system',
+      action: 'AUTH_ORPHAN_RECONCILIATION_REQUIRED',
+      entity_type: 'auth_user',
+      entity_id: ctx.userId,
+      details: `Context: ${contextLabel}; RPC outcome was ambiguous and database verification could not confirm rollback. Preserved Auth user for operator reconciliation.`,
+    });
+  } catch {
+    // Never mask the primary error
+  }
+  return 'preserved_unknown';
+}
+
 function b2n(val: unknown): number {
   return val === true || val === 1 ? 1 : 0;
 }
@@ -168,14 +612,17 @@ export class SupabaseStore implements SchoolStore {
       .limit(1);
     if (error) {
       const msg = formatSupabaseError(error);
-      if (msg.includes('schema cache') || error.code === 'PGRST205' || error.code === '42P01') {
+      if (isSchemaOrTableMissingError(error)) {
         return false;
       }
       if (error.code === '42501' || msg.toLowerCase().includes('permission denied')) {
         throw new HttpError(
           503,
-          'Database permission denied for table profiles on service_role. Ensure service_role has GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role in Supabase SQL Editor.'
+          'Database permission denied for table profiles on service_role. Ensure service_role has required SELECT privileges in Supabase SQL Editor.'
         );
+      }
+      if (isDatabaseServiceUnavailableError(error)) {
+        throw new HttpError(503, msg);
       }
       throw new HttpError(500, msg);
     }
@@ -202,6 +649,72 @@ export class SupabaseStore implements SchoolStore {
       this.isBootstrapCompleted().catch(() => false),
     ]);
     return hasAdmin || lockCompleted;
+  }
+
+  private async mapBootstrapRpcError(
+    err: SupabaseErrorLike | null | undefined,
+    rpcName: 'claim_super_admin_bootstrap' | 'complete_super_admin_bootstrap'
+  ): Promise<HttpError> {
+    const code = err?.code || '';
+    const msg = err?.message || `Failed to execute ${rpcName}.`;
+    const lower = msg.toLowerCase();
+
+    if (isMissingRpcError(err)) {
+      return new HttpError(
+        503,
+        `Required database security RPC (${rpcName}) is not installed yet. Apply Migrations 007 and 010 before initializing the administrator account.`
+      );
+    }
+    if (code === '42501' || lower.includes('permission denied')) {
+      return new HttpError(
+        503,
+        `Database permission configuration is incomplete for ${rpcName}. Confirm Migrations 007 and 010 have been applied.`
+      );
+    }
+    if (isDatabaseServiceUnavailableError(err)) {
+      return new HttpError(
+        503,
+        formatSupabaseError(err, 'Database service is temporarily unavailable while completing administrator setup. Please try again.')
+      );
+    }
+    if (code === '22023' || lower.includes('do not match the intended account')) {
+      return new HttpError(400, msg, { code: 'BOOTSTRAP_INVALID_INPUT' });
+    }
+    if (lower.includes('already been configured')) {
+      return new HttpError(403, 'Initial administrator has already been configured.', {
+        code: 'BOOTSTRAP_ALREADY_COMPLETED',
+        bootstrapCompleted: true,
+      });
+    }
+    if (lower.includes('bootstrap lock is not active')) {
+      const completed = await this.isAdminSetupCompleted().catch(() => false);
+      if (completed) {
+        return new HttpError(403, 'Initial administrator has already been configured.', {
+          code: 'BOOTSTRAP_ALREADY_COMPLETED',
+          bootstrapCompleted: true,
+        });
+      }
+      return new HttpError(409, 'Bootstrap claim lock is no longer active. Please retry setup.', {
+        code: 'BOOTSTRAP_LOCK_INACTIVE',
+        bootstrapCompleted: false,
+      });
+    }
+    if (lower.includes('invalid or superseded bootstrap claim token')) {
+      return new HttpError(409, msg, {
+        code: 'BOOTSTRAP_CLAIM_INVALID',
+        bootstrapCompleted: false,
+      });
+    }
+    if (lower.includes('bootstrap claim lease has expired')) {
+      return new HttpError(409, msg, {
+        code: 'BOOTSTRAP_LEASE_EXPIRED',
+        bootstrapCompleted: false,
+      });
+    }
+    if (code === '23505' || /cannot be promoted|missing profile stub|provenance/i.test(msg)) {
+      return new HttpError(409, msg, { code: 'BOOTSTRAP_ACCOUNT_CONFLICT' });
+    }
+    return new HttpError(500, formatSupabaseError(err, `Failed to execute ${rpcName}.`));
   }
 
   private async getWebsiteContentBundle(): Promise<{
@@ -559,112 +1072,103 @@ export class SupabaseStore implements SchoolStore {
 
     return withBootstrapMutex(async () => {
       const admin = getSupabaseAdmin();
-      let claimedViaRpc = false;
 
-      const { data: claimTokenRes, error: lockErr } = await admin.rpc('claim_super_admin_bootstrap', {
-        p_lease_seconds: 120,
-      });
-
-      let claimToken: string | null = null;
-      if (!lockErr) {
-        if (!claimTokenRes || typeof claimTokenRes !== 'string' || !claimTokenRes.trim()) {
-          throw new HttpError(403, 'Initial administrator has already been configured.', {
-            code: 'BOOTSTRAP_ALREADY_COMPLETED',
-            bootstrapCompleted: true,
-          });
-        }
-        claimToken = claimTokenRes.trim();
-        claimedViaRpc = true;
-      } else {
-        const code = (lockErr as { code?: string }).code;
-        if (code !== 'PGRST202' && code !== '42883') {
-          throw new HttpError(500, formatSupabaseError(lockErr));
-        }
-        if (await this.hasConfiguredAdmin()) {
-          throw new HttpError(403, 'Initial administrator has already been configured.', {
-            code: 'BOOTSTRAP_ALREADY_COMPLETED',
-            bootstrapCompleted: true,
-          });
-        }
+      let claimTokenRes: unknown = null;
+      let lockErr: SupabaseErrorLike | null = null;
+      try {
+        const res = await admin.rpc('claim_super_admin_bootstrap', {
+          p_lease_seconds: 120,
+        });
+        claimTokenRes = res.data;
+        lockErr = res.error as SupabaseErrorLike | null;
+      } catch (rpcThrownErr) {
+        throw mapThrownExceptionToHttpError(
+          rpcThrownErr,
+          'Failed to claim administrator bootstrap lock.',
+          'claim_super_admin_bootstrap'
+        );
       }
 
+      if (lockErr) {
+        throw await this.mapBootstrapRpcError(lockErr, 'claim_super_admin_bootstrap');
+      }
+
+      if (!claimTokenRes || typeof claimTokenRes !== 'string' || !claimTokenRes.trim()) {
+        const alreadyCompleted = await this.isAdminSetupCompleted();
+        if (alreadyCompleted) {
+          throw new HttpError(403, 'Initial administrator has already been configured.', {
+            code: 'BOOTSTRAP_ALREADY_COMPLETED',
+            bootstrapCompleted: true,
+          });
+        }
+        throw new HttpError(
+          409,
+          'Initial administrator setup is currently in progress. Please wait a moment and try again.',
+          {
+            code: 'BOOTSTRAP_IN_PROGRESS',
+            bootstrapCompleted: false,
+          }
+        );
+      }
+
+      const claimToken = claimTokenRes.trim();
       let createdUserId: string | null = null;
+      let safeToCleanupCreatedUser = true;
+      let definitePreCommitFailure = false;
       let completedProfile = false;
       try {
-        const { data: existingProfile } = await admin
+        const { data: existingProfile, error: existingErr } = await admin
           .from('profiles')
           .select('id')
           .ilike('email', escapePostgrestLike(cleanEmail))
           .maybeSingle();
+        if (existingErr) {
+          throw mapThrownExceptionToHttpError(existingErr, 'Failed to verify existing administrator profiles.');
+        }
         if (existingProfile) {
           throw new HttpError(409, 'An account with this email already exists.');
         }
 
-        const { data: createdAuth, error: authErr } = await admin.auth.admin.createUser({
-          email: cleanEmail,
-          password: rawPassword,
-          email_confirm: true,
-          user_metadata: { full_name: cleanName, role: 'super_admin' },
-        });
-        if (authErr || !createdAuth.user) {
-          throw new HttpError(400, authErr?.message || 'Unable to create administrator account.');
+        const { user: createdAuthUser, duplicateError, validationError } = await createAuthUserSafely(
+          admin,
+          {
+            email: cleanEmail,
+            password: rawPassword,
+            email_confirm: true,
+            user_metadata: { full_name: cleanName, role: 'super_admin' },
+          },
+          'bootstrapAdmin',
+          { actorName: cleanName, actorRole: 'super_admin', targetHint: cleanEmail }
+        );
+        if (duplicateError) {
+          throw new HttpError(409, 'An account with this email already exists.');
         }
-        createdUserId = createdAuth.user.id;
-        const createdEmail = String(createdAuth.user.email || '').trim().toLowerCase();
+        if (validationError || !createdAuthUser) {
+          throw new HttpError(400, validationError?.message || 'Unable to create administrator account.');
+        }
+        createdUserId = createdAuthUser.id;
+        const createdEmail = String(createdAuthUser.email || '').trim().toLowerCase();
         if (!createdEmail || createdEmail !== cleanEmail) {
+          definitePreCommitFailure = true;
           throw new HttpError(400, 'Created Supabase Auth account email verification failed.');
         }
 
-        let user: AuthUser;
-        if (claimedViaRpc && claimToken) {
-          const { data: finalized, error: finErr } = await admin.rpc('complete_super_admin_bootstrap', {
-            p_user_id: createdUserId,
-            p_email: cleanEmail,
-            p_full_name: cleanName,
-            p_claim_token: claimToken,
-            p_phone: cleanPhone || null,
-          });
-          if (finErr || !finalized) {
-            const finMsg = finErr?.message || 'Failed to finalize administrator profile.';
-            const alreadyDone =
-              finMsg.toLowerCase().includes('already been configured') ||
-              finMsg.toLowerCase().includes('already completed');
-            throw new HttpError(
-              403,
-              finMsg,
-              alreadyDone ? { code: 'BOOTSTRAP_ALREADY_COMPLETED', bootstrapCompleted: true } : undefined
-            );
-          }
-          user = mapProfileToAuthUser(finalized as Record<string, unknown>);
-        } else {
-          // Fallback pre-006 check to prevent duplicate super admin creation
-          if (await this.hasConfiguredAdmin()) {
-            throw new HttpError(403, 'Initial administrator has already been configured.', {
-              code: 'BOOTSTRAP_ALREADY_COMPLETED',
-              bootstrapCompleted: true,
-            });
-          }
-          const { data: insertedProfile, error: profErr } = await admin
-            .from('profiles')
-            .upsert(
-              {
-                id: createdUserId,
-                email: cleanEmail,
-                full_name: cleanName,
-                phone: cleanPhone || null,
-                role: 'super_admin',
-                status: 'active',
-                must_change_password: false,
-              },
-              { onConflict: 'id' }
-            )
-            .select('id, email, reg_number, full_name, phone, role, status, must_change_password')
-            .single();
-          if (profErr || !insertedProfile) {
-            throw new HttpError(500, profErr?.message || 'Failed to save administrator profile.');
-          }
-          user = mapProfileToAuthUser(insertedProfile);
+        const { data: finalized, error: finErr } = await admin.rpc('complete_super_admin_bootstrap', {
+          p_user_id: createdUserId,
+          p_email: cleanEmail,
+          p_full_name: cleanName,
+          p_claim_token: claimToken,
+          p_phone: cleanPhone || null,
+        });
+        if (finErr) {
+          safeToCleanupCreatedUser = isSafeToCleanupNewAuthUser(finErr);
+          definitePreCommitFailure = isDefinitePreCommitRpcError(finErr as SupabaseErrorLike);
+          throw await this.mapBootstrapRpcError(finErr as SupabaseErrorLike, 'complete_super_admin_bootstrap');
         }
+        if (!finalized) {
+          throw new HttpError(500, 'Failed to finalize administrator profile.');
+        }
+        const user = mapProfileToAuthUser(finalized as Record<string, unknown>);
         completedProfile = true;
 
         const authClient = createSupabaseAuthClient();
@@ -692,13 +1196,24 @@ export class SupabaseStore implements SchoolStore {
 
         return { token: signInData.session.access_token, user };
       } catch (err) {
+        let confirmedCommitted = completedProfile;
         if (createdUserId && !completedProfile) {
-          await admin.auth.admin.deleteUser(createdUserId).catch(() => undefined);
+          const outcome = await resolveAmbiguousCleanupSafely(
+            admin,
+            { kind: 'bootstrap', userId: createdUserId },
+            'bootstrapAdmin',
+            definitePreCommitFailure,
+            safeToCleanupCreatedUser,
+            { actorName: cleanName, actorRole: 'super_admin' }
+          );
+          if (outcome === 'committed') {
+            confirmedCommitted = true;
+          }
         }
-        if (claimedViaRpc && !completedProfile && claimToken) {
+        if (!confirmedCommitted && claimToken) {
           await admin.rpc('release_super_admin_bootstrap', { p_claim_token: claimToken }).then(() => undefined, () => undefined);
         }
-        throw err;
+        throw mapThrownExceptionToHttpError(err, 'Failed to finalize administrator setup.', 'complete_super_admin_bootstrap');
       }
     });
   }
@@ -762,7 +1277,12 @@ export class SupabaseStore implements SchoolStore {
       throw new HttpError(401, 'Invalid login credentials.');
     }
     if (profile.status === 'pending') {
-      throw new HttpError(403, 'Your teacher account request is awaiting administrator approval.');
+      throw new HttpError(
+        403,
+        profile.role === 'teacher'
+          ? 'Your teacher account request is awaiting administrator approval.'
+          : 'This account is pending administrator activation and cannot sign in yet.'
+      );
     }
     if (profile.status === 'suspended') {
       throw new HttpError(403, 'This account has been suspended. Contact the School Administrator.');
@@ -835,56 +1355,73 @@ export class SupabaseStore implements SchoolStore {
     }
 
     const admin = getSupabaseAdmin();
-    const { data: existing } = await admin
+    const { data: existing, error: existingErr } = await admin
       .from('profiles')
       .select('id')
       .ilike('email', escapePostgrestLike(cleanEmail))
       .maybeSingle();
+    if (existingErr) {
+      throw mapThrownExceptionToHttpError(existingErr, 'Unable to verify existing accounts.');
+    }
     if (existing) {
       throw new HttpError(409, 'An account with this email address already exists.');
     }
 
-    const { data: createdAuth, error: authErr } = await admin.auth.admin.createUser({
-      email: cleanEmail,
-      password: rawPassword,
-      email_confirm: true,
-      user_metadata: { full_name: cleanName, role: 'teacher' },
-    });
-    if (authErr || !createdAuth.user) {
-      throw new HttpError(409, authErr?.message || 'Unable to register account.');
+    const { user: createdAuthUser, duplicateError, validationError } = await createAuthUserSafely(
+      admin,
+      {
+        email: cleanEmail,
+        password: rawPassword,
+        email_confirm: true,
+        user_metadata: { full_name: cleanName, role: 'teacher' },
+      },
+      'registerTeacherRequest',
+      { actorName: cleanName, actorRole: 'teacher', targetHint: cleanEmail }
+    );
+    if (duplicateError) {
+      throw new HttpError(409, duplicateError.message || 'An account with this email address already exists.');
+    }
+    if (validationError || !createdAuthUser) {
+      throw new HttpError(400, validationError?.message || 'Unable to register account.');
     }
 
-    const userId = createdAuth.user.id;
-    const { error: profErr } = await admin.from('profiles').insert({
-      id: userId,
-      email: cleanEmail,
-      full_name: cleanName,
-      phone: cleanPhone,
-      role: 'teacher',
-      status: 'pending',
-      must_change_password: false,
-    });
-    if (profErr) {
-      await admin.auth.admin.deleteUser(userId);
-      throw new HttpError(500, profErr.message);
+    const userId = createdAuthUser.id;
+    let profileCreated = false;
+    let safeToCleanup = true;
+    let definitePreCommitFailure = false;
+    try {
+      const { data: rpcData, error: rpcErr } = await admin.rpc('register_teacher_profile_safe', {
+        p_new_user_id: userId,
+        p_email: cleanEmail,
+        p_full_name: cleanName,
+        p_phone: cleanPhone,
+      });
+      if (rpcErr) {
+        safeToCleanup = isSafeToCleanupNewAuthUser(rpcErr);
+        definitePreCommitFailure = isDefinitePreCommitRpcError(rpcErr as SupabaseErrorLike);
+        throw mapAdminRpcError(rpcErr, 'register_teacher_profile_safe', 'Migration 010');
+      }
+      if (!rpcData) {
+        throw new HttpError(500, 'Unable to confirm teacher registration profile.');
+      }
+      profileCreated = true;
+    } catch (err) {
+      if (!profileCreated) {
+        await resolveAmbiguousCleanupSafely(
+          admin,
+          { kind: 'teacher', userId },
+          'registerTeacherRequest',
+          definitePreCommitFailure,
+          safeToCleanup,
+          {
+            actorUserId: userId,
+            actorName: cleanName,
+            actorRole: 'teacher',
+          }
+        );
+      }
+      throw mapThrownExceptionToHttpError(err, 'Unable to register account.', 'register_teacher_profile_safe');
     }
-
-    await admin.from('notifications').insert({
-      id: crypto.randomUUID(),
-      target_role: 'admin',
-      title: 'Pending Teacher Registration',
-      message: `${cleanName} (${cleanEmail}) requested a teacher portal account.`,
-    });
-
-    await this.recordAudit({
-      actorUserId: userId,
-      actorName: cleanName,
-      actorRole: 'teacher',
-      action: 'TEACHER_REQUEST_ACCOUNT',
-      entityType: 'user',
-      entityId: userId,
-      details: 'Teacher account pending administrator approval',
-    });
 
     return {
       message: 'Teacher account request submitted. You can sign in once the School Administrator approves your account.',
@@ -1411,16 +1948,24 @@ export class SupabaseStore implements SchoolStore {
     actor: AuthUser,
     payload: { full_name?: string; email?: string; phone?: string; role?: string; password?: string }
   ): Promise<{ id: string }> {
+    if (actor.status !== 'active' || (actor.role !== 'super_admin' && actor.role !== 'admin')) {
+      throw new HttpError(403, 'Only active administrators can create staff accounts.');
+    }
+    const cleanRole = typeof payload.role === 'string' ? payload.role.trim().toLowerCase() : '';
+    if ((cleanRole === 'admin' || cleanRole === 'super_admin') && actor.role !== 'super_admin') {
+      throw new HttpError(403, 'Only a Super Administrator can create Administrator accounts.');
+    }
+
     const cleanName = typeof payload.full_name === 'string' ? payload.full_name.trim() : '';
     const cleanEmail = normalizeEmail(payload.email);
     const cleanPhone = typeof payload.phone === 'string' ? payload.phone.trim() : '';
-    const allowedRoles = ['admin', 'principal', 'teacher', 'parent'];
+    const allowedRoles = ['super_admin', 'admin', 'principal', 'teacher', 'parent'];
 
     if (
       cleanName.length < 3 ||
       !isValidEmailAddress(cleanEmail) ||
-      !payload.role ||
-      !allowedRoles.includes(payload.role) ||
+      !cleanRole ||
+      !allowedRoles.includes(cleanRole) ||
       typeof payload.password !== 'string' ||
       payload.password.length < 8
     ) {
@@ -1428,135 +1973,151 @@ export class SupabaseStore implements SchoolStore {
     }
 
     const admin = getSupabaseAdmin();
-    const { data: existing } = await admin
+    // Fast pre-check before creating the Auth user (authoritative check runs inside the DB RPC lock)
+    const { data: actorRow, error: actorErr } = await admin
+      .from('profiles')
+      .select('id, role, status')
+      .eq('id', actor.id)
+      .maybeSingle();
+    if (actorErr) throw new HttpError(500, actorErr.message);
+    if (!actorRow || actorRow.status !== 'active' || (actorRow.role !== 'super_admin' && actorRow.role !== 'admin')) {
+      throw new HttpError(403, 'Only active administrators can create staff accounts.');
+    }
+    if ((cleanRole === 'admin' || cleanRole === 'super_admin') && actorRow.role !== 'super_admin') {
+      throw new HttpError(403, 'Only a Super Administrator can create Administrator accounts.');
+    }
+
+    const { data: existing, error: existingErr } = await admin
       .from('profiles')
       .select('id')
       .ilike('email', escapePostgrestLike(cleanEmail))
       .maybeSingle();
+    if (existingErr) {
+      throw mapThrownExceptionToHttpError(existingErr, 'Unable to verify existing accounts.');
+    }
     if (existing) {
       throw new HttpError(409, 'Email already registered.');
     }
 
-    const { data: authRes, error: authErr } = await admin.auth.admin.createUser({
-      email: cleanEmail,
-      password: payload.password,
-      email_confirm: true,
-      user_metadata: { full_name: cleanName, role: payload.role },
-    });
-    if (authErr || !authRes.user) {
-      throw new HttpError(409, authErr?.message || 'Unable to create staff account.');
+    const { user: authCreatedUser, duplicateError, validationError } = await createAuthUserSafely(
+      admin,
+      {
+        email: cleanEmail,
+        password: payload.password,
+        email_confirm: true,
+        user_metadata: { full_name: cleanName, role: cleanRole },
+      },
+      'createStaffUser',
+      {
+        actorUserId: actor.id,
+        actorName: actor.full_name,
+        actorRole: actor.role,
+        targetHint: cleanEmail,
+      }
+    );
+    if (duplicateError) {
+      throw new HttpError(409, duplicateError.message || 'Email already registered.');
+    }
+    if (validationError || !authCreatedUser) {
+      throw new HttpError(400, validationError?.message || 'Unable to create staff account.');
     }
 
-    const id = authRes.user.id;
-    const { error: profErr } = await admin.from('profiles').insert({
-      id,
-      email: cleanEmail,
-      full_name: cleanName,
-      phone: cleanPhone || null,
-      role: payload.role,
-      status: 'active',
-      must_change_password: false,
-    });
-    if (profErr) {
-      await admin.auth.admin.deleteUser(id);
-      throw new HttpError(500, profErr.message);
+    const id = authCreatedUser.id;
+    let profileCreated = false;
+    let safeToCleanup = true;
+    let definitePreCommitFailure = false;
+    // Atomic cross-instance creation inside PostgreSQL (advisory lock + actor row lock + provenance + audit log)
+    // Never falls back to a direct profiles.insert().
+    try {
+      const { data: rpcData, error: rpcErr } = await admin.rpc('create_staff_profile_safe', {
+        p_actor_id: actor.id,
+        p_new_user_id: id,
+        p_email: cleanEmail,
+        p_full_name: cleanName,
+        p_phone: cleanPhone || null,
+        p_role: cleanRole,
+      });
+      if (rpcErr) {
+        safeToCleanup = isSafeToCleanupNewAuthUser(rpcErr);
+        definitePreCommitFailure = isDefinitePreCommitRpcError(rpcErr as SupabaseErrorLike);
+        throw mapAdminRpcError(rpcErr, 'create_staff_profile_safe', 'Migration 010');
+      }
+      if (!rpcData) {
+        throw new HttpError(500, 'Unable to confirm staff account creation.');
+      }
+      profileCreated = true;
+    } catch (err) {
+      if (!profileCreated) {
+        await resolveAmbiguousCleanupSafely(
+          admin,
+          { kind: 'staff', userId: id },
+          'createStaffUser',
+          definitePreCommitFailure,
+          safeToCleanup,
+          {
+            actorUserId: actor.id,
+            actorName: actor.full_name,
+            actorRole: actor.role,
+          }
+        );
+      }
+      throw mapThrownExceptionToHttpError(err, 'Unable to create staff account.', 'create_staff_profile_safe');
     }
-
-    await this.recordAudit({
-      actorUserId: actor.id,
-      actorName: actor.full_name,
-      actorRole: actor.role,
-      action: 'CREATE_STAFF_USER',
-      entityType: 'user',
-      entityId: id,
-      details: `Created ${payload.role}: ${cleanName}`,
-    });
 
     return { id };
   }
 
   async updateUserStatus(actor: AuthUser, targetId: string, status: string): Promise<void> {
-    if (!['active', 'pending', 'suspended'].includes(status)) {
+    if (actor.status !== 'active' || (actor.role !== 'super_admin' && actor.role !== 'admin')) {
+      throw new HttpError(403, 'Only active administrators can update account status.');
+    }
+    const cleanStatus = typeof status === 'string' ? status.trim().toLowerCase() : '';
+    if (!['active', 'pending', 'suspended'].includes(cleanStatus)) {
       throw new HttpError(400, 'Invalid status.');
     }
+
     const admin = getSupabaseAdmin();
-    const { data: target } = await admin.from('profiles').select('id, full_name, role').eq('id', targetId).maybeSingle();
-    if (!target) {
-      throw new HttpError(404, 'User not found.');
-    }
-    if (target.role === 'super_admin' && actor.role !== 'super_admin') {
-      throw new HttpError(403, 'Only a Super Administrator can modify another Super Administrator account.');
-    }
-    if (target.role === 'admin' && target.id !== actor.id && actor.role !== 'super_admin') {
-      throw new HttpError(403, 'Only a Super Administrator can modify peer Administrator accounts.');
-    }
-    if (target.id === actor.id && status !== 'active') {
-      throw new HttpError(400, 'You cannot suspend your own active administrator account.');
-    }
-
-    const { error: updErr } = await admin
-      .from('profiles')
-      .update({ status, updated_at: new Date().toISOString() })
-      .eq('id', target.id);
-    if (updErr) throw new HttpError(500, updErr.message);
-
-    if (status === 'active' && target.role === 'teacher') {
-      await admin.from('notifications').insert({
-        id: crypto.randomUUID(),
-        user_id: target.id,
-        title: 'Teacher Account Approved',
-        message: 'Your Al-Ameen Comprehensive High School teacher portal account has been approved.',
-      });
-    }
-
-    await this.recordAudit({
-      actorUserId: actor.id,
-      actorName: actor.full_name,
-      actorRole: actor.role,
-      action: 'UPDATE_USER_STATUS',
-      entityType: 'user',
-      entityId: String(target.id),
-      details: `${target.full_name} set to ${status}`,
+    // Atomic cross-instance enforcement inside PostgreSQL (advisory lock + row locks + audit log)
+    // Never falls back to an unprotected direct table UPDATE.
+    const { data, error } = await admin.rpc('update_user_status_safe', {
+      p_actor_id: actor.id,
+      p_target_id: targetId,
+      p_new_status: cleanStatus,
     });
+    if (error) {
+      throw mapAdminRpcError(error, 'update_user_status_safe');
+    }
+    if (!data) {
+      throw new HttpError(500, 'Unable to confirm account status update result.');
+    }
   }
 
   async updateUserRole(actor: AuthUser, targetId: string, role: string): Promise<void> {
-    if (!['admin', 'principal', 'teacher', 'parent'].includes(role)) {
-      throw new HttpError(400, 'Role must be admin, principal, teacher, or parent.');
+    if (actor.status !== 'active' || (actor.role !== 'super_admin' && actor.role !== 'admin')) {
+      throw new HttpError(403, 'Only active administrators can update account roles.');
     }
+    const cleanRole = typeof role === 'string' ? role.trim().toLowerCase() : '';
+    if ((cleanRole === 'admin' || cleanRole === 'super_admin') && actor.role !== 'super_admin') {
+      throw new HttpError(403, 'Only a Super Administrator can assign or modify Administrator roles.');
+    }
+    if (!['super_admin', 'admin', 'principal', 'teacher', 'parent'].includes(cleanRole)) {
+      throw new HttpError(400, 'Role must be super_admin, admin, principal, teacher, or parent.');
+    }
+
     const admin = getSupabaseAdmin();
-    const { data: target } = await admin.from('profiles').select('id, full_name, role').eq('id', targetId).maybeSingle();
-    if (!target) {
-      throw new HttpError(404, 'User not found.');
-    }
-    if (target.id === actor.id) {
-      throw new HttpError(400, 'You cannot change your own active account role.');
-    }
-    if (target.role === 'super_admin' && actor.role !== 'super_admin') {
-      throw new HttpError(403, 'Only a Super Administrator can change a Super Administrator role.');
-    }
-    if ((role === 'admin' || target.role === 'admin') && actor.role !== 'super_admin') {
-      throw new HttpError(403, 'Only a Super Administrator may grant or revoke Administrator roles.');
-    }
-    if (target.role === 'student') {
-      throw new HttpError(400, 'Student accounts cannot be reassigned to staff/parent roles.');
-    }
-
-    const { error: updErr } = await admin
-      .from('profiles')
-      .update({ role, updated_at: new Date().toISOString() })
-      .eq('id', target.id);
-    if (updErr) throw new HttpError(500, updErr.message);
-
-    await this.recordAudit({
-      actorUserId: actor.id,
-      actorName: actor.full_name,
-      actorRole: actor.role,
-      action: 'UPDATE_USER_ROLE',
-      entityType: 'user',
-      entityId: String(target.id),
-      details: `${target.full_name} role changed from ${target.role} to ${role}`,
+    // Atomic cross-instance enforcement inside PostgreSQL (advisory lock + row locks + audit log)
+    // Never falls back to an unprotected direct table UPDATE.
+    const { data, error } = await admin.rpc('update_user_role_safe', {
+      p_actor_id: actor.id,
+      p_target_id: targetId,
+      p_new_role: cleanRole,
     });
+    if (error) {
+      throw mapAdminRpcError(error, 'update_user_role_safe');
+    }
+    if (!data) {
+      throw new HttpError(500, 'Unable to confirm account role update result.');
+    }
   }
 
   async listParentLinks(): Promise<Array<Record<string, unknown>>> {
@@ -2119,6 +2680,10 @@ export class SupabaseStore implements SchoolStore {
   }
 
   async createStudent(actor: AuthUser, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (actor.status !== 'active' || !['super_admin', 'admin', 'teacher'].includes(actor.role)) {
+      throw new HttpError(403, 'Only authorized staff members can register students.');
+    }
+
     const {
       full_name,
       gender,
@@ -2152,6 +2717,21 @@ export class SupabaseStore implements SchoolStore {
     }
 
     const admin = getSupabaseAdmin();
+    // Fast actor status/role pre-check before provisioning Auth credentials
+    // (Authoritative check runs inside register_student_safe under advisory lock)
+    const { data: actorRow, error: actorErr } = await admin
+      .from('profiles')
+      .select('id, role, status')
+      .eq('id', actor.id)
+      .maybeSingle();
+    if (actorErr) throw new HttpError(500, actorErr.message);
+    if (!actorRow || actorRow.status !== 'active' || !['super_admin', 'admin', 'teacher'].includes(String(actorRow.role))) {
+      throw new HttpError(403, 'Only authorized staff members can register students.');
+    }
+    if (actorRow.role === 'teacher' && !(await this.isTeacherAssigned(actor.id, classIdStr))) {
+      throw new HttpError(403, 'Teachers can only register students into their assigned classes.');
+    }
+
     const [{ data: sess }, { data: cls }] = await Promise.all([
       admin.from('academic_sessions').select('id').eq('id', sessionIdStr).maybeSingle(),
       admin.from('classes').select('level').eq('id', classIdStr).maybeSingle(),
@@ -2176,29 +2756,6 @@ export class SupabaseStore implements SchoolStore {
       throw new HttpError(400, 'Invalid student photo URL.');
     }
 
-    let finalReg = typeof reg_number === 'string' ? reg_number.trim().toUpperCase() : '';
-    if (!finalReg) {
-      const year = new Date().getFullYear();
-      const { count } = await admin.from('student_profiles').select('id', { count: 'exact', head: true });
-      const seq = (count || 0) + 1;
-      finalReg = `ACHS/${year}/${String(seq).padStart(4, '0')}`;
-      while (true) {
-        const { data: dup } = await admin.from('student_profiles').select('id').ilike('reg_number', finalReg).maybeSingle();
-        if (!dup) break;
-        const rand = Math.floor(100 + Math.random() * 900);
-        finalReg = `ACHS/${year}/${String(seq + rand).padStart(4, '0')}`;
-      }
-    } else {
-      if (!/^[A-Z0-9/_-]{3,32}$/.test(finalReg)) {
-        throw new HttpError(400, 'Registration number must be 3–32 characters using letters, numbers, /, _, or -.');
-      }
-      const { data: dupReg } = await admin.from('student_profiles').select('id').ilike('reg_number', finalReg).maybeSingle();
-      const { data: dupUser } = await admin.from('profiles').select('id').ilike('reg_number', finalReg).maybeSingle();
-      if (dupReg || dupUser) {
-        throw new HttpError(409, `Registration number ${finalReg} already exists.`);
-      }
-    }
-
     const rawPass = typeof initial_password === 'string' && initial_password.length >= 6 ? initial_password : '';
     if (!rawPass) {
       throw new HttpError(400, 'Please assign an initial student portal password (minimum 6 characters).');
@@ -2214,87 +2771,236 @@ export class SupabaseStore implements SchoolStore {
       }
     }
 
-    const authEmail = toSyntheticStudentEmail(finalReg);
-    const { data: authCreated, error: authErr } = await admin.auth.admin.createUser({
-      email: authEmail,
-      password: rawPass,
-      email_confirm: true,
-      user_metadata: { full_name: cleanName, reg_number: finalReg, role: 'student' },
-    });
-    if (authErr || !authCreated.user) {
-      throw new HttpError(409, authErr?.message || 'Unable to provision student login credentials.');
-    }
+    const isStudentRegTaken = async (candidateReg: string): Promise<boolean> => {
+      const escapedCandidate = escapePostgrestLike(candidateReg);
+      const candidateEmail = toSyntheticStudentEmail(candidateReg);
+      const [{ data: dupSp }, { data: dupProfReg }, { data: dupProfEmail }] = await Promise.all([
+        admin.from('student_profiles').select('id').ilike('reg_number', escapedCandidate).maybeSingle(),
+        admin.from('profiles').select('id').ilike('reg_number', escapedCandidate).maybeSingle(),
+        admin.from('profiles').select('id').eq('email', candidateEmail).maybeSingle(),
+      ]);
+      return Boolean(dupSp || dupProfReg || dupProfEmail);
+    };
 
-    const userId = authCreated.user.id;
-    const studentId = crypto.randomUUID();
-    const enrollmentId = crypto.randomUUID();
-    const admDate = typeof admission_date === 'string' && admission_date ? admission_date : new Date().toISOString().slice(0, 10);
+    const fetchAllPaginatedRows = async <T>(
+      table: 'student_profiles' | 'profiles',
+      columns: string
+    ): Promise<T[]> => {
+      const PAGE_SIZE = 500;
+      const MAX_PAGES = 200;
+      const collected: T[] = [];
+      let offset = 0;
 
-    try {
-      const { error: profErr } = await admin.from('profiles').insert({
-        id: userId,
-        reg_number: finalReg,
-        full_name: cleanName,
-        phone: cleanPhone,
-        role: 'student',
-        status: 'active',
-        must_change_password: true,
-      });
-      if (profErr) throw profErr;
+      for (let page = 0; page < MAX_PAGES; page++) {
+        const { data, error, count } = await admin
+          .from(table)
+          .select(columns, { count: 'exact' })
+          .order('id', { ascending: true })
+          .range(offset, offset + PAGE_SIZE - 1);
 
-      const { error: spErr } = await admin.from('student_profiles').insert({
-        id: studentId,
-        user_id: userId,
-        reg_number: finalReg,
-        full_name: cleanName,
-        gender: genderStr,
-        date_of_birth: typeof date_of_birth === 'string' && date_of_birth ? date_of_birth : null,
-        parent_name: cleanParent,
-        parent_phone: cleanPhone,
-        parent_email: typeof parent_email === 'string' && parent_email ? parent_email : null,
-        admission_date: admDate,
-        photo_url: cleanPhotoUrl || null,
-      });
-      if (spErr) throw spErr;
+        if (error) {
+          throw mapThrownExceptionToHttpError(error, `Failed to paginate ${table} for student registration numbering.`);
+        }
+        const batch = (data || []) as T[];
+        collected.push(...batch);
+        offset += batch.length;
 
-      const { error: enrErr } = await admin.from('student_enrollments').insert({
-        id: enrollmentId,
-        student_id: studentId,
-        session_id: sessionIdStr,
-        class_id: classIdStr,
-        department_id: cls.level === 'Senior' ? deptIdStr : null,
-        status: 'active',
-      });
-      if (enrErr) throw enrErr;
-
-      if (validSubjectIds.length > 0) {
-        const subRows = validSubjectIds.map((sid) => ({
-          id: crypto.randomUUID(),
-          enrollment_id: enrollmentId,
-          subject_id: sid,
-        }));
-        const { error: ssErr } = await admin.from('student_subjects').upsert(subRows, {
-          onConflict: 'enrollment_id,subject_id',
-          ignoreDuplicates: true,
-        });
-        if (ssErr) throw ssErr;
+        if (typeof count === 'number' && Number.isFinite(count)) {
+          if (offset >= count) {
+            return collected;
+          }
+          if (batch.length === 0) {
+            throw new HttpError(503, `Incomplete pagination while reading ${table} (${offset}/${count} rows).`);
+          }
+        } else {
+          if (batch.length < PAGE_SIZE) {
+            return collected;
+          }
+          if (batch.length === 0) {
+            return collected;
+          }
+        }
       }
-    } catch (err) {
-      await admin.auth.admin.deleteUser(userId);
-      throw new HttpError(500, err instanceof Error ? err.message : 'Failed to register student.');
+
+      throw new HttpError(500, `Exceeded maximum pagination window while scanning ${table} for registration numbers.`);
+    };
+
+    const getNextSequenceForYear = async (year: number): Promise<number> => {
+      const pattern = new RegExp(`^ACHS/${year}/(\\d+)$`, 'i');
+      const syntheticPattern = new RegExp(`^reg_achs_${year}_(\\d+)@students\\.alameen\\.internal$`, 'i');
+      const [spRows, profRows] = await Promise.all([
+        fetchAllPaginatedRows<{ reg_number?: unknown }>('student_profiles', 'reg_number'),
+        fetchAllPaginatedRows<{ reg_number?: unknown; email?: unknown }>('profiles', 'reg_number, email'),
+      ]);
+      let maxSeq = 0;
+      for (const row of spRows) {
+        const m = pattern.exec(String(row.reg_number || '').trim());
+        if (m) {
+          const n = Number.parseInt(m[1], 10);
+          if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+        }
+      }
+      for (const row of profRows) {
+        const rm = pattern.exec(String(row.reg_number || '').trim());
+        if (rm) {
+          const n = Number.parseInt(rm[1], 10);
+          if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+        }
+        const em = syntheticPattern.exec(String(row.email || '').trim());
+        if (em) {
+          const n = Number.parseInt(em[1], 10);
+          if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+        }
+      }
+      return maxSeq + 1;
+    };
+
+    const requestedReg = typeof reg_number === 'string' ? reg_number.trim().toUpperCase() : '';
+    const isAutoGeneratedReg = !requestedReg;
+    if (!isAutoGeneratedReg) {
+      if (!/^[A-Z0-9/_-]{3,32}$/.test(requestedReg)) {
+        throw new HttpError(400, 'Registration number must be 3–32 characters using letters, numbers, /, _, or -.');
+      }
+      if (await isStudentRegTaken(requestedReg)) {
+        throw new HttpError(409, `Registration number ${requestedReg} already exists.`);
+      }
     }
 
-    await this.recordAudit({
-      actorUserId: actor.id,
-      actorName: actor.full_name,
-      actorRole: actor.role,
-      action: 'REGISTER_STUDENT',
-      entityType: 'student',
-      entityId: studentId,
-      details: `${cleanName} (${finalReg})`,
-    });
+    const year = new Date().getUTCFullYear();
+    let nextSeq = isAutoGeneratedReg ? await getNextSequenceForYear(year) : 0;
+    const admDate = typeof admission_date === 'string' && admission_date ? admission_date : new Date().toISOString().slice(0, 10);
+    const MAX_ATTEMPTS = isAutoGeneratedReg ? 8 : 1;
 
-    return { student_id: studentId, enrollment_id: enrollmentId, reg_number: finalReg };
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      let finalReg = requestedReg;
+      if (isAutoGeneratedReg) {
+        if (attempt > 0) {
+          const latestSeq = await getNextSequenceForYear(year);
+          nextSeq = Math.max(nextSeq, latestSeq);
+        }
+        for (let probe = 0; probe < 50; probe++) {
+          const candidate = `ACHS/${year}/${String(nextSeq).padStart(4, '0')}`;
+          if (!(await isStudentRegTaken(candidate))) {
+            finalReg = candidate;
+            break;
+          }
+          nextSeq += 1;
+        }
+        if (!finalReg) {
+          throw new HttpError(409, 'Unable to find an available sequential registration number.');
+        }
+      }
+
+      const authEmail = toSyntheticStudentEmail(finalReg);
+      const { user: createdStudentAuth, duplicateError, validationError } = await createAuthUserSafely(
+        admin,
+        {
+          email: authEmail,
+          password: rawPass,
+          email_confirm: true,
+          user_metadata: { full_name: cleanName, reg_number: finalReg, role: 'student' },
+        },
+        'createStudent',
+        {
+          actorUserId: actor.id,
+          actorName: actor.full_name,
+          actorRole: actor.role,
+          targetHint: finalReg,
+        }
+      );
+      if (duplicateError) {
+        if (isAutoGeneratedReg) {
+          // Another instance or leftover pending Auth stub claimed this synthetic email: advance cleanly without touching existing Auth users
+          nextSeq += 1;
+          continue;
+        }
+        throw new HttpError(409, duplicateError.message || 'Unable to provision student login credentials.');
+      }
+      if (validationError || !createdStudentAuth) {
+        throw new HttpError(400, validationError?.message || 'Unable to provision student login credentials.');
+      }
+
+      const userId = createdStudentAuth.id;
+      let registrationSucceeded = false;
+      let safeToCleanup = true;
+      let definitePreCommitFailure = false;
+      let regConflictCollision = false;
+
+      // Single atomic SECURITY DEFINER transaction handles profiles, student_profiles,
+      // student_enrollments, student_subjects, and REGISTER_STUDENT audit log together.
+      // On definite DB failure, PostgreSQL rolls back all relational rows before Auth cleanup runs;
+      // on ambiguous transport failures, DB verification prevents deleting a committed student.
+      try {
+        const { data: rpcData, error: rpcErr } = await admin.rpc('register_student_safe', {
+          p_actor_id: actor.id,
+          p_new_user_id: userId,
+          p_reg_number: finalReg,
+          p_full_name: cleanName,
+          p_gender: genderStr,
+          p_date_of_birth: typeof date_of_birth === 'string' && date_of_birth ? date_of_birth : null,
+          p_parent_name: cleanParent,
+          p_parent_phone: cleanPhone,
+          p_parent_email: typeof parent_email === 'string' && parent_email ? parent_email : null,
+          p_admission_date: admDate,
+          p_photo_url: cleanPhotoUrl || null,
+          p_session_id: sessionIdStr,
+          p_class_id: classIdStr,
+          p_department_id: cls.level === 'Senior' ? deptIdStr : null,
+          p_subject_ids: validSubjectIds,
+        });
+        if (rpcErr) {
+          safeToCleanup = isSafeToCleanupNewAuthUser(rpcErr, true);
+          definitePreCommitFailure = isDefinitePreCommitRpcError(rpcErr as SupabaseErrorLike);
+          regConflictCollision =
+            rpcErr.code === '23505' && /^Registration number .* already exists\.?$/i.test(rpcErr.message || '');
+          throw mapAdminRpcError(rpcErr, 'register_student_safe', 'Migration 010');
+        }
+        if (!rpcData || typeof rpcData !== 'object') {
+          throw new HttpError(500, 'Unable to confirm atomic student registration.');
+        }
+
+        const out = rpcData as { student_id?: unknown; enrollment_id?: unknown; reg_number?: unknown };
+        if (!out.student_id || !out.enrollment_id || !out.reg_number) {
+          throw new HttpError(500, 'Student registration returned an incomplete record.');
+        }
+
+        registrationSucceeded = true;
+        return {
+          student_id: String(out.student_id),
+          enrollment_id: String(out.enrollment_id),
+          reg_number: String(out.reg_number),
+        };
+      } catch (err) {
+        let confirmedCommitted = registrationSucceeded;
+        if (!registrationSucceeded) {
+          const outcome = await resolveAmbiguousCleanupSafely(
+            admin,
+            { kind: 'student', userId },
+            'register_student_safe',
+            definitePreCommitFailure,
+            safeToCleanup,
+            {
+              actorUserId: actor.id,
+              actorName: actor.full_name,
+              actorRole: actor.role,
+            }
+          );
+          if (outcome === 'committed') {
+            confirmedCommitted = true;
+          }
+        }
+        if (!confirmedCommitted && isAutoGeneratedReg && regConflictCollision && attempt + 1 < MAX_ATTEMPTS) {
+          nextSeq += 1;
+          continue;
+        }
+        throw mapThrownExceptionToHttpError(err, 'Failed to register student.', 'register_student_safe');
+      }
+    }
+
+    throw new HttpError(
+      409,
+      'Unable to allocate a unique sequential student registration number after concurrent attempts. Please retry.'
+    );
   }
 
   async promoteStudent(actor: AuthUser, studentId: string, payload: Record<string, unknown>): Promise<{ enrollment_id: string }> {

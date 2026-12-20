@@ -432,27 +432,39 @@ export class SqliteStore implements SchoolStore {
 
     const { hash, salt } = hashPassword(rawPassword);
     const id = crypto.randomUUID();
-    db.prepare(
-      `INSERT INTO users (id, email, full_name, phone, role, status, password_hash, password_salt)
-       VALUES (?, ?, ?, ?, 'teacher', 'pending', ?, ?)`
-    ).run(id, cleanEmail, cleanName, cleanPhone, hash, salt);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const dup = db.prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?)').get(cleanEmail);
+      if (dup) {
+        throw new HttpError(409, 'An account with this email address already exists.');
+      }
 
-    db.prepare('INSERT INTO notifications (id, target_role, title, message) VALUES (?, ?, ?, ?)').run(
-      crypto.randomUUID(),
-      'admin',
-      'Pending Teacher Registration',
-      `${cleanName} (${cleanEmail}) requested a teacher portal account.`
-    );
+      db.prepare(
+        `INSERT INTO users (id, email, full_name, phone, role, status, password_hash, password_salt)
+         VALUES (?, ?, ?, ?, 'teacher', 'pending', ?, ?)`
+      ).run(id, cleanEmail, cleanName, cleanPhone, hash, salt);
 
-    recordAuditLog({
-      actorUserId: id,
-      actorName: cleanName,
-      actorRole: 'teacher',
-      action: 'TEACHER_REQUEST_ACCOUNT',
-      entityType: 'user',
-      entityId: id,
-      details: 'Teacher account pending administrator approval',
-    });
+      db.prepare('INSERT INTO notifications (id, target_role, title, message) VALUES (?, ?, ?, ?)').run(
+        crypto.randomUUID(),
+        'admin',
+        'Pending Teacher Registration',
+        `${cleanName} (${cleanEmail}) requested a teacher portal account.`
+      );
+
+      recordAuditLog({
+        actorUserId: id,
+        actorName: cleanName,
+        actorRole: 'teacher',
+        action: 'TEACHER_REQUEST_ACCOUNT',
+        entityType: 'user',
+        entityId: id,
+        details: 'Teacher account pending administrator approval',
+      });
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
 
     return {
       message: 'Teacher account request submitted. You can sign in once the School Administrator approves your account.',
@@ -793,121 +805,217 @@ export class SqliteStore implements SchoolStore {
     payload: { full_name?: string; email?: string; phone?: string; role?: string; password?: string }
   ): Promise<{ id: string }> {
     ensureSqlite();
+    if (actor.status !== 'active' || (actor.role !== 'super_admin' && actor.role !== 'admin')) {
+      throw new HttpError(403, 'Only active administrators can create staff accounts.');
+    }
+    const cleanRole = typeof payload.role === 'string' ? payload.role.trim().toLowerCase() : '';
+    if ((cleanRole === 'admin' || cleanRole === 'super_admin') && actor.role !== 'super_admin') {
+      throw new HttpError(403, 'Only a Super Administrator can create Administrator accounts.');
+    }
+
     const cleanName = typeof payload.full_name === 'string' ? payload.full_name.trim() : '';
     const cleanEmail = normalizeEmail(payload.email);
     const cleanPhone = typeof payload.phone === 'string' ? payload.phone.trim() : '';
-    const allowedRoles = ['admin', 'principal', 'teacher', 'parent'];
+    const allowedRoles = ['super_admin', 'admin', 'principal', 'teacher', 'parent'];
 
     if (
       cleanName.length < 3 ||
       !isValidEmailAddress(cleanEmail) ||
-      !payload.role ||
-      !allowedRoles.includes(payload.role) ||
+      !cleanRole ||
+      !allowedRoles.includes(cleanRole) ||
       typeof payload.password !== 'string' ||
       payload.password.length < 8
     ) {
       throw new HttpError(400, 'Valid name, email address, role, and password (min 8 chars) are required.');
     }
 
-    if (payload.role === 'admin' && actor.role !== 'super_admin') {
-      throw new HttpError(403, 'Only a Super Administrator can create Administrator accounts.');
-    }
-
-    const existing = db.prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?)').get(cleanEmail);
-    if (existing) {
-      throw new HttpError(409, 'Email already registered.');
-    }
-
     const { hash, salt } = hashPassword(payload.password);
     const id = crypto.randomUUID();
-    db.prepare(
-      `INSERT INTO users (id, email, full_name, phone, role, status, password_hash, password_salt)
-       VALUES (?, ?, ?, ?, ?, 'active', ?, ?)`
-    ).run(id, cleanEmail, cleanName, cleanPhone || null, payload.role, hash, salt);
 
-    recordAuditLog({
-      actorUserId: actor.id,
-      actorName: actor.full_name,
-      actorRole: actor.role,
-      action: 'CREATE_STAFF_USER',
-      entityType: 'user',
-      entityId: id,
-      details: `Created ${payload.role}: ${cleanName}`,
-    });
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const actorRow = db.prepare('SELECT id, full_name, role, status FROM users WHERE id = ?').get(actor.id) as
+        | { id: string; full_name: string; role: string; status: string }
+        | undefined;
+      if (!actorRow || actorRow.status !== 'active' || (actorRow.role !== 'super_admin' && actorRow.role !== 'admin')) {
+        throw new HttpError(403, 'Only active administrators can create staff accounts.');
+      }
+      if ((cleanRole === 'admin' || cleanRole === 'super_admin') && actorRow.role !== 'super_admin') {
+        throw new HttpError(403, 'Only a Super Administrator can create Administrator accounts.');
+      }
+
+      const existing = db.prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?)').get(cleanEmail);
+      if (existing) {
+        throw new HttpError(409, 'Email already registered.');
+      }
+
+      db.prepare(
+        `INSERT INTO users (id, email, full_name, phone, role, status, password_hash, password_salt)
+         VALUES (?, ?, ?, ?, ?, 'active', ?, ?)`
+      ).run(id, cleanEmail, cleanName, cleanPhone || null, cleanRole, hash, salt);
+
+      recordAuditLog({
+        actorUserId: actorRow.id,
+        actorName: actorRow.full_name,
+        actorRole: actorRow.role,
+        action: 'CREATE_STAFF_USER',
+        entityType: 'user',
+        entityId: id,
+        details: `Created ${cleanRole}: ${cleanName}`,
+      });
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
 
     return { id };
   }
 
   async updateUserStatus(actor: AuthUser, targetId: string, status: string): Promise<void> {
     ensureSqlite();
-    if (!['active', 'pending', 'suspended'].includes(status)) {
+    if (actor.status !== 'active' || (actor.role !== 'super_admin' && actor.role !== 'admin')) {
+      throw new HttpError(403, 'Only active administrators can update account status.');
+    }
+    const cleanStatus = typeof status === 'string' ? status.trim().toLowerCase() : '';
+    if (!['active', 'pending', 'suspended'].includes(cleanStatus)) {
       throw new HttpError(400, 'Invalid status.');
     }
-    const target = db.prepare('SELECT id, full_name, role FROM users WHERE id = ?').get(targetId) as
-      | { id: string; full_name: string; role: string }
-      | undefined;
-    if (!target) {
-      throw new HttpError(404, 'User not found.');
-    }
-    if ((target.role === 'super_admin' || target.role === 'admin') && actor.role !== 'super_admin') {
-      throw new HttpError(403, 'Only a Super Administrator can modify Administrator or Super Administrator accounts.');
-    }
-    if (target.id === actor.id && status !== 'active') {
-      throw new HttpError(400, 'You cannot suspend your own active administrator account.');
-    }
 
-    db.prepare("UPDATE users SET status = ?, updated_at = datetime('now') WHERE id = ?").run(status, target.id);
-    if (status === 'active' && target.role === 'teacher') {
-      db.prepare('INSERT INTO notifications (id, user_id, title, message) VALUES (?, ?, ?, ?)').run(
-        crypto.randomUUID(),
-        target.id,
-        'Teacher Account Approved',
-        'Your Al-Ameen Comprehensive High School teacher portal account has been approved.'
-      );
-    }
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const actorRow = db.prepare('SELECT id, full_name, role, status FROM users WHERE id = ?').get(actor.id) as
+        | { id: string; full_name: string; role: string; status: string }
+        | undefined;
+      if (!actorRow || actorRow.status !== 'active' || (actorRow.role !== 'super_admin' && actorRow.role !== 'admin')) {
+        throw new HttpError(403, 'Only active administrators can update account status.');
+      }
 
-    recordAuditLog({
-      actorUserId: actor.id,
-      actorName: actor.full_name,
-      actorRole: actor.role,
-      action: 'UPDATE_USER_STATUS',
-      entityType: 'user',
-      entityId: target.id,
-      details: `${target.full_name} set to ${status}`,
-    });
+      const target = db.prepare('SELECT id, full_name, role, status FROM users WHERE id = ?').get(targetId) as
+        | { id: string; full_name: string; role: string; status: string }
+        | undefined;
+      if (!target) {
+        throw new HttpError(404, 'User not found.');
+      }
+
+      if ((target.role === 'super_admin' || target.role === 'admin') && actorRow.role !== 'super_admin') {
+        throw new HttpError(403, 'Only a Super Administrator can modify Administrator or Super Administrator accounts.');
+      }
+      if (target.id === actor.id && cleanStatus !== 'active') {
+        throw new HttpError(400, 'You cannot suspend your own active administrator account.');
+      }
+
+      if (target.role === 'super_admin' && target.status === 'active' && cleanStatus !== 'active') {
+        const other = db
+          .prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'super_admin' AND status = 'active' AND id != ?")
+          .get(target.id) as { cnt: number };
+        if (other.cnt < 1) {
+          throw new HttpError(
+            400,
+            'Action denied: Al-Ameen Comprehensive High School must retain at least one active Super Administrator.'
+          );
+        }
+      }
+
+      db.prepare("UPDATE users SET status = ?, updated_at = datetime('now') WHERE id = ?").run(cleanStatus, target.id);
+      if (cleanStatus === 'active' && target.role === 'teacher' && target.status !== 'active') {
+        db.prepare('INSERT INTO notifications (id, user_id, title, message) VALUES (?, ?, ?, ?)').run(
+          crypto.randomUUID(),
+          target.id,
+          'Teacher Account Approved',
+          'Your Al-Ameen Comprehensive High School teacher portal account has been approved.'
+        );
+      }
+
+      recordAuditLog({
+        actorUserId: actorRow.id,
+        actorName: actorRow.full_name,
+        actorRole: actorRow.role,
+        action: 'UPDATE_USER_STATUS',
+        entityType: 'user',
+        entityId: target.id,
+        details: `${target.full_name} set to ${cleanStatus}`,
+      });
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   async updateUserRole(actor: AuthUser, targetId: string, role: string): Promise<void> {
     ensureSqlite();
-    if (!['admin', 'principal', 'teacher', 'parent'].includes(role)) {
-      throw new HttpError(400, 'Role must be admin, principal, teacher, or parent.');
+    if (actor.status !== 'active' || (actor.role !== 'super_admin' && actor.role !== 'admin')) {
+      throw new HttpError(403, 'Only active administrators can update account roles.');
     }
-    const target = db.prepare('SELECT id, full_name, role FROM users WHERE id = ?').get(targetId) as
-      | { id: string; full_name: string; role: string }
-      | undefined;
-    if (!target) {
-      throw new HttpError(404, 'User not found.');
-    }
-    if (target.id === actor.id) {
-      throw new HttpError(400, 'You cannot change your own active account role.');
-    }
-    if ((target.role === 'super_admin' || target.role === 'admin' || role === 'admin') && actor.role !== 'super_admin') {
+    const cleanRole = typeof role === 'string' ? role.trim().toLowerCase() : '';
+    if ((cleanRole === 'admin' || cleanRole === 'super_admin') && actor.role !== 'super_admin') {
       throw new HttpError(403, 'Only a Super Administrator can assign or modify Administrator roles.');
     }
-    if (target.role === 'student') {
-      throw new HttpError(400, 'Student accounts cannot be reassigned to staff/parent roles.');
+    if (!['super_admin', 'admin', 'principal', 'teacher', 'parent'].includes(cleanRole)) {
+      throw new HttpError(400, 'Role must be super_admin, admin, principal, teacher, or parent.');
     }
 
-    db.prepare("UPDATE users SET role = ?, updated_at = datetime('now') WHERE id = ?").run(role, target.id);
-    recordAuditLog({
-      actorUserId: actor.id,
-      actorName: actor.full_name,
-      actorRole: actor.role,
-      action: 'UPDATE_USER_ROLE',
-      entityType: 'user',
-      entityId: target.id,
-      details: `${target.full_name} role changed from ${target.role} to ${role}`,
-    });
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const actorRow = db.prepare('SELECT id, full_name, role, status FROM users WHERE id = ?').get(actor.id) as
+        | { id: string; full_name: string; role: string; status: string }
+        | undefined;
+      if (!actorRow || actorRow.status !== 'active' || (actorRow.role !== 'super_admin' && actorRow.role !== 'admin')) {
+        throw new HttpError(403, 'Only active administrators can update account roles.');
+      }
+
+      const target = db.prepare('SELECT id, full_name, role, status FROM users WHERE id = ?').get(targetId) as
+        | { id: string; full_name: string; role: string; status: string }
+        | undefined;
+      if (!target) {
+        throw new HttpError(404, 'User not found.');
+      }
+
+      if (target.id === actor.id) {
+        throw new HttpError(400, 'You cannot change your own active account role.');
+      }
+      if (
+        (target.role === 'super_admin' || target.role === 'admin' || cleanRole === 'admin' || cleanRole === 'super_admin') &&
+        actorRow.role !== 'super_admin'
+      ) {
+        throw new HttpError(403, 'Only a Super Administrator can assign or modify Administrator roles.');
+      }
+      if (target.role === 'student') {
+        throw new HttpError(400, 'Student accounts cannot be reassigned to staff/parent roles.');
+      }
+      if (cleanRole === 'super_admin' && target.role !== 'super_admin' && target.status !== 'active') {
+        throw new HttpError(400, 'Only active accounts can be promoted to Super Administrator.');
+      }
+
+      if (target.role === 'super_admin' && target.status === 'active' && cleanRole !== 'super_admin') {
+        const other = db
+          .prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'super_admin' AND status = 'active' AND id != ?")
+          .get(target.id) as { cnt: number };
+        if (other.cnt < 1) {
+          throw new HttpError(
+            400,
+            'Action denied: Al-Ameen Comprehensive High School must retain at least one active Super Administrator.'
+          );
+        }
+      }
+
+      db.prepare("UPDATE users SET role = ?, updated_at = datetime('now') WHERE id = ?").run(cleanRole, target.id);
+
+      recordAuditLog({
+        actorUserId: actorRow.id,
+        actorName: actorRow.full_name,
+        actorRole: actorRow.role,
+        action: 'UPDATE_USER_ROLE',
+        entityType: 'user',
+        entityId: target.id,
+        details: `${target.full_name} role changed from ${target.role} to ${cleanRole}`,
+      });
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   async listParentLinks(): Promise<Array<Record<string, unknown>>> {
@@ -1377,6 +1485,10 @@ export class SqliteStore implements SchoolStore {
 
   async createStudent(actor: AuthUser, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
     ensureSqlite();
+    if (actor.status !== 'active' || !['super_admin', 'admin', 'teacher'].includes(actor.role)) {
+      throw new HttpError(403, 'Only authorized staff members can register students.');
+    }
+
     const {
       full_name,
       gender,
@@ -1394,8 +1506,8 @@ export class SqliteStore implements SchoolStore {
       initial_password,
     } = payload;
 
-    const classIdStr = typeof class_id === 'string' ? class_id : '';
-    const sessionIdStr = typeof session_id === 'string' ? session_id : '';
+    const classIdStr = typeof class_id === 'string' ? class_id.trim() : '';
+    const sessionIdStr = typeof session_id === 'string' ? session_id.trim() : '';
 
     if (actor.role === 'teacher' && !isTeacherAssigned(actor.id, classIdStr)) {
       throw new HttpError(403, 'Teachers can only register students into their assigned classes.');
@@ -1404,50 +1516,20 @@ export class SqliteStore implements SchoolStore {
     const cleanName = typeof full_name === 'string' ? full_name.trim() : '';
     const cleanParent = typeof parent_name === 'string' ? parent_name.trim() : '';
     const cleanPhone = typeof parent_phone === 'string' ? parent_phone.trim() : '';
-    const genderStr = typeof gender === 'string' ? gender : '';
+    const genderStr = typeof gender === 'string' ? gender.trim() : '';
     if (!cleanName || !['Male', 'Female'].includes(genderStr) || !cleanParent || !cleanPhone || !sessionIdStr || !classIdStr) {
       throw new HttpError(400, 'Full name, gender, parent contact, session, and class are required.');
     }
 
-    const sess = db.prepare('SELECT id FROM academic_sessions WHERE id = ?').get(sessionIdStr);
-    if (!sess) {
-      throw new HttpError(400, 'Invalid academic session selected.');
-    }
-    const cls = db.prepare('SELECT level FROM classes WHERE id = ?').get(classIdStr) as { level: string } | undefined;
-    if (!cls) {
-      throw new HttpError(400, 'Invalid class selected.');
-    }
-    const deptIdStr = typeof department_id === 'string' && department_id ? department_id : null;
-    if (cls.level === 'Senior' && !deptIdStr) {
-      throw new HttpError(400, 'Senior Secondary students must be assigned to a department (Science, Commercial, or Arts).');
-    }
-    if (deptIdStr && !db.prepare('SELECT id FROM departments WHERE id = ?').get(deptIdStr)) {
-      throw new HttpError(400, 'Invalid department selected.');
-    }
-
+    const deptIdStr = typeof department_id === 'string' && department_id.trim() ? department_id.trim() : null;
     const cleanPhotoUrl = typeof photo_url === 'string' ? photo_url.trim() : '';
     if (cleanPhotoUrl && !/^\/api\/portal\/student-photo\/[a-f0-9-]+\.(jpg|png|webp)$/i.test(cleanPhotoUrl)) {
       throw new HttpError(400, 'Invalid student photo URL.');
     }
 
-    let finalReg = typeof reg_number === 'string' ? reg_number.trim().toUpperCase() : '';
-    if (!finalReg) {
-      const year = new Date().getFullYear();
-      const seq = (db.prepare('SELECT COUNT(*) AS c FROM student_profiles').get() as { c: number }).c + 1;
-      finalReg = `ACHS/${year}/${String(seq).padStart(4, '0')}`;
-      while (db.prepare('SELECT 1 FROM student_profiles WHERE UPPER(reg_number) = ?').get(finalReg)) {
-        const rand = Math.floor(100 + Math.random() * 900);
-        finalReg = `ACHS/${year}/${String(seq + rand).padStart(4, '0')}`;
-      }
-    } else {
-      if (!/^[A-Z0-9/_-]{3,32}$/.test(finalReg)) {
-        throw new HttpError(400, 'Registration number must be 3–32 characters using letters, numbers, /, _, or -.');
-      }
-      const dupReg = db.prepare('SELECT 1 FROM student_profiles WHERE UPPER(reg_number) = ?').get(finalReg);
-      const dupUser = db.prepare('SELECT 1 FROM users WHERE UPPER(reg_number) = ?').get(finalReg);
-      if (dupReg || dupUser) {
-        throw new HttpError(409, `Registration number ${finalReg} already exists.`);
-      }
+    const explicitReg = typeof reg_number === 'string' ? reg_number.trim().toUpperCase() : '';
+    if (explicitReg && !/^[A-Z0-9/_-]{3,32}$/.test(explicitReg)) {
+      throw new HttpError(400, 'Registration number must be 3–32 characters using letters, numbers, /, _, or -.');
     }
 
     const rawPass = typeof initial_password === 'string' && initial_password.length >= 6 ? initial_password : '';
@@ -1456,25 +1538,84 @@ export class SqliteStore implements SchoolStore {
     }
 
     const validSubjectIds = Array.isArray(subject_ids)
-      ? Array.from(new Set(subject_ids.filter((sid): sid is string => typeof sid === 'string' && sid.length > 0)))
+      ? Array.from(new Set(subject_ids.filter((sid): sid is string => typeof sid === 'string' && sid.trim().length > 0).map((sid) => sid.trim())))
       : [];
-    if (validSubjectIds.length > 0) {
-      const checkSub = db.prepare('SELECT 1 FROM subjects WHERE id = ?');
-      for (const sid of validSubjectIds) {
-        if (!checkSub.get(sid)) {
-          throw new HttpError(400, 'One or more selected subjects do not exist.');
-        }
-      }
-    }
 
     const { hash, salt } = hashPassword(rawPass);
     const userId = crypto.randomUUID();
     const studentId = crypto.randomUUID();
     const enrollmentId = crypto.randomUUID();
-    const admDate = typeof admission_date === 'string' && admission_date ? admission_date : new Date().toISOString().slice(0, 10);
+    const admDate = typeof admission_date === 'string' && admission_date.trim() ? admission_date.trim() : new Date().toISOString().slice(0, 10);
+    let finalReg = explicitReg;
 
-    db.exec('BEGIN');
+    db.exec('BEGIN IMMEDIATE');
     try {
+      const actorRow = db.prepare('SELECT id, full_name, role, status FROM users WHERE id = ?').get(actor.id) as
+        | { id: string; full_name: string; role: string; status: string }
+        | undefined;
+      if (!actorRow || actorRow.status !== 'active' || !['super_admin', 'admin', 'teacher'].includes(actorRow.role)) {
+        throw new HttpError(403, 'Only authorized staff members can register students.');
+      }
+      if (actorRow.role === 'teacher' && !isTeacherAssigned(actorRow.id, classIdStr)) {
+        throw new HttpError(403, 'Teachers can only register students into their assigned classes.');
+      }
+
+      const sess = db.prepare('SELECT id FROM academic_sessions WHERE id = ?').get(sessionIdStr);
+      if (!sess) {
+        throw new HttpError(400, 'Invalid academic session selected.');
+      }
+      const cls = db.prepare('SELECT level FROM classes WHERE id = ?').get(classIdStr) as { level: string } | undefined;
+      if (!cls) {
+        throw new HttpError(400, 'Invalid class selected.');
+      }
+      if (cls.level === 'Senior' && !deptIdStr) {
+        throw new HttpError(400, 'Senior Secondary students must be assigned to a department (Science, Commercial, or Arts).');
+      }
+      if (deptIdStr && !db.prepare('SELECT id FROM departments WHERE id = ?').get(deptIdStr)) {
+        throw new HttpError(400, 'Invalid department selected.');
+      }
+
+      if (validSubjectIds.length > 0) {
+        const checkSub = db.prepare('SELECT 1 FROM subjects WHERE id = ?');
+        for (const sid of validSubjectIds) {
+          if (!checkSub.get(sid)) {
+            throw new HttpError(400, 'One or more selected subjects do not exist.');
+          }
+        }
+      }
+
+      if (!finalReg) {
+        const year = new Date().getUTCFullYear();
+        const pattern = new RegExp(`^ACHS/${year}/(\\d+)$`, 'i');
+        let maxSeq = 0;
+        const spRegs = db.prepare('SELECT reg_number FROM student_profiles').all() as Array<{ reg_number: string }>;
+        const userRegs = db
+          .prepare('SELECT reg_number FROM users WHERE reg_number IS NOT NULL')
+          .all() as Array<{ reg_number: string }>;
+        for (const r of [...spRegs, ...userRegs]) {
+          const m = pattern.exec(String(r.reg_number || '').trim());
+          if (m) {
+            const n = Number.parseInt(m[1], 10);
+            if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+          }
+        }
+        let seq = maxSeq + 1;
+        finalReg = `ACHS/${year}/${String(seq).padStart(4, '0')}`;
+        while (
+          db.prepare('SELECT 1 FROM student_profiles WHERE UPPER(reg_number) = ?').get(finalReg) ||
+          db.prepare('SELECT 1 FROM users WHERE UPPER(reg_number) = ?').get(finalReg)
+        ) {
+          seq += 1;
+          finalReg = `ACHS/${year}/${String(seq).padStart(4, '0')}`;
+        }
+      } else {
+        const dupReg = db.prepare('SELECT 1 FROM student_profiles WHERE UPPER(reg_number) = ?').get(finalReg);
+        const dupUser = db.prepare('SELECT 1 FROM users WHERE UPPER(reg_number) = ?').get(finalReg);
+        if (dupReg || dupUser) {
+          throw new HttpError(409, `Registration number ${finalReg} already exists.`);
+        }
+      }
+
       db.prepare(
         `INSERT INTO users (id, reg_number, full_name, phone, role, status, password_hash, password_salt, must_change_password)
          VALUES (?, ?, ?, ?, 'student', 'active', ?, ?, 1)`
@@ -1508,21 +1649,21 @@ export class SqliteStore implements SchoolStore {
           insSub.run(crypto.randomUUID(), enrollmentId, sid);
         }
       }
+
+      recordAuditLog({
+        actorUserId: actorRow.id,
+        actorName: actorRow.full_name,
+        actorRole: actorRow.role,
+        action: 'REGISTER_STUDENT',
+        entityType: 'student',
+        entityId: studentId,
+        details: `${cleanName} (${finalReg})`,
+      });
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
       throw err;
     }
-
-    recordAuditLog({
-      actorUserId: actor.id,
-      actorName: actor.full_name,
-      actorRole: actor.role,
-      action: 'REGISTER_STUDENT',
-      entityType: 'student',
-      entityId: studentId,
-      details: `${cleanName} (${finalReg})`,
-    });
 
     return { student_id: studentId, enrollment_id: enrollmentId, reg_number: finalReg };
   }
