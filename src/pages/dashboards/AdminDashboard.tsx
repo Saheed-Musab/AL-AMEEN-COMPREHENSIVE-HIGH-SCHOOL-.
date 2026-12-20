@@ -17,6 +17,11 @@ import {
   UserCheck,
   Users,
   Wallet,
+  Bot,
+  Plus,
+  Search,
+  Tag,
+  Trash2,
 } from 'lucide-react';
 import type { AuthUser, WebsiteContentBundle } from '../../types/school';
 import { apiRequest, uploadPortalImage } from '../../lib/api';
@@ -84,6 +89,7 @@ const SECTIONS: NavSection[] = [
   { id: 'fees', label: 'School Fees', icon: <Wallet className="h-4 w-4" /> },
   { id: 'logs', label: 'Audit Logs', icon: <FileText className="h-4 w-4" /> },
   { id: 'settings', label: 'Grading & Settings', icon: <Settings className="h-4 w-4" /> },
+  { id: 'knowledge', label: 'SKU AI Knowledge', icon: <Bot className="h-4 w-4" /> },
 ];
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
@@ -129,6 +135,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [auditLogs, setAuditLogs] = useState<Array<Record<string, unknown>>>([]);
   const [feesData, setFeesData] = useState<{ categories: Array<Record<string, unknown>>; studentFees: Array<Record<string, unknown>> }>({ categories: [], studentFees: [] });
   const [websiteContent, setWebsiteContent] = useState<WebsiteContentBundle | null>(null);
+
+  // SKU AI Knowledge Management
+  const [knowledgeRecords, setKnowledgeRecords] = useState<Array<Record<string, unknown>>>([]);
+  const [knowledgeCategories, setKnowledgeCategories] = useState<Record<string, string>>({});
+  const [knowledgeFilterCat, setKnowledgeFilterCat] = useState<string>('all');
+  const [knowledgeSearch, setKnowledgeSearch] = useState<string>('');
+  const [showKnowledgeModal, setShowKnowledgeModal] = useState<boolean>(false);
+  const [kbEditingId, setKbEditingId] = useState<string>('');
+  const [kbTitle, setKbTitle] = useState<string>('');
+  const [kbCategory, setKbCategory] = useState<string>('A_IDENTITY');
+  const [kbSubcategory, setKbSubcategory] = useState<string>('');
+  const [kbContent, setKbContent] = useState<string>('');
+  const [kbKeywords, setKbKeywords] = useState<string>('');
+  const [kbAltQuestions, setKbAltQuestions] = useState<string>('');
+  const [kbRoute, setKbRoute] = useState<string>('');
+  const [kbActionLabel, setKbActionLabel] = useState<string>('');
 
   // Forms state
   const [searchQ, setSearchQ] = useState('');
@@ -311,6 +333,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (section === 'logs') {
         const res = await apiRequest<{ logs: Array<Record<string, unknown>> }>(`/api/portal/audit-logs?q=${encodeURIComponent(searchQ)}`);
         setAuditLogs(res.logs || []);
+      }
+      if (section === 'knowledge') {
+        const res = await apiRequest<{ records: Array<Record<string, unknown>>; categories: Record<string, string> }>('/api/portal/knowledge-base');
+        setKnowledgeRecords(res.records || []);
+        setKnowledgeCategories(res.categories || {});
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load section records.');
@@ -2729,6 +2756,417 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               Save Grading Scale
             </button>
           </div>
+        </div>
+      )}
+
+      {/* 15. SKU AI KNOWLEDGE BASE MANAGEMENT */}
+      {section === 'knowledge' && (
+        <div className="space-y-6">
+          {/* Header Card */}
+          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+              <div>
+                <h2 className="flex items-center gap-2 font-serif text-lg font-semibold text-slate-900">
+                  <Bot className="h-5 w-5 text-emerald-800" />
+                  SKU AI Knowledge Management System
+                </h2>
+                <p className="mt-1 text-xs text-slate-500">
+                  Manage verified school facts across 20 canonical categories. Published changes become immediately retrievable by SKU AI without redeploying code.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    loadSectionData();
+                    notify('Knowledge records refreshed from live database.');
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                >
+                  Refresh Live
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setKbEditingId('');
+                    setKbTitle('');
+                    setKbCategory('A_IDENTITY');
+                    setKbSubcategory('');
+                    setKbContent('');
+                    setKbKeywords('');
+                    setKbAltQuestions('');
+                    setKbRoute('/about');
+                    setKbActionLabel('Learn More');
+                    setShowKnowledgeModal(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-800 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-emerald-900"
+                >
+                  <Plus className="h-4 w-4" />
+                  Add Knowledge Record
+                </button>
+              </div>
+            </div>
+
+            {/* Quick Metrics */}
+            <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-4 border-t border-slate-100 pt-4 text-xs">
+              <div className="rounded-lg bg-slate-50 p-2.5">
+                <span className="text-slate-500">Total Records</span>
+                <p className="mt-1 font-serif text-lg font-bold text-slate-900">{knowledgeRecords.length}</p>
+              </div>
+              <div className="rounded-lg bg-emerald-50 p-2.5">
+                <span className="text-emerald-700">Verified & Active</span>
+                <p className="mt-1 font-serif text-lg font-bold text-emerald-900">
+                  {knowledgeRecords.filter((r) => r.verificationStatus === 'verified').length}
+                </p>
+              </div>
+              <div className="rounded-lg bg-blue-50 p-2.5">
+                <span className="text-blue-700">Knowledge Categories</span>
+                <p className="mt-1 font-serif text-lg font-bold text-blue-900">
+                  {Object.keys(knowledgeCategories).length || 20}
+                </p>
+              </div>
+              <div className="rounded-lg bg-purple-50 p-2.5">
+                <span className="text-purple-700">Public Visibility</span>
+                <p className="mt-1 font-serif text-lg font-bold text-purple-900">
+                  {knowledgeRecords.filter((r) => r.audience === 'public' || r.audience === 'all').length}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Filter Bar */}
+          <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-1 items-center gap-2">
+              <div className="relative flex-1 max-w-md">
+                <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-400" />
+                <input
+                  type="text"
+                  placeholder="Search records by title, content, or keyword..."
+                  value={knowledgeSearch}
+                  onChange={(e) => setKnowledgeSearch(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 py-1.5 pl-8 pr-3 text-xs focus:border-emerald-600 focus:outline-none"
+                />
+              </div>
+              <select
+                value={knowledgeFilterCat}
+                onChange={(e) => setKnowledgeFilterCat(e.target.value)}
+                className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-700 focus:border-emerald-600 focus:outline-none"
+              >
+                <option value="all">All Categories (A–T)</option>
+                {Object.entries(knowledgeCategories).map(([key, label]) => (
+                  <option key={key} value={key}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <span className="text-xs text-slate-400">
+              Showing{' '}
+              {
+                knowledgeRecords
+                  .filter((r) => knowledgeFilterCat === 'all' || r.category === knowledgeFilterCat)
+                  .filter(
+                    (r) =>
+                      !knowledgeSearch ||
+                      String(r.title || '').toLowerCase().includes(knowledgeSearch.toLowerCase()) ||
+                      String(r.content || '').toLowerCase().includes(knowledgeSearch.toLowerCase())
+                  ).length
+              }{' '}
+              records
+            </span>
+          </div>
+
+          {/* Records List */}
+          <div className="grid gap-3 sm:grid-cols-2">
+            {knowledgeRecords
+              .filter((r) => knowledgeFilterCat === 'all' || r.category === knowledgeFilterCat)
+              .filter(
+                (r) =>
+                  !knowledgeSearch ||
+                  String(r.title || '').toLowerCase().includes(knowledgeSearch.toLowerCase()) ||
+                  String(r.content || '').toLowerCase().includes(knowledgeSearch.toLowerCase())
+              )
+              .map((rec) => {
+                const id = String(rec.id || '');
+                const title = String(rec.title || 'Untitled');
+                const category = String(rec.category || '');
+                const categoryLabel = knowledgeCategories[category] || String(rec.categoryLabel || category);
+                const content = String(rec.content || '');
+                const status = String(rec.verificationStatus || 'verified');
+                const source = String(rec.sourceRef || 'School Source');
+                const route = String(rec.route || '');
+                const keywords = Array.isArray(rec.keywords) ? rec.keywords : [];
+
+                return (
+                  <div key={id} className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-4 shadow-sm hover:border-slate-300 transition-colors">
+                    <div>
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="inline-block rounded-md bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
+                          {categoryLabel}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                              status === 'verified'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : status === 'pending'
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-slate-100 text-slate-600'
+                            }`}
+                          >
+                            {status.toUpperCase()}
+                          </span>
+                        </div>
+                      </div>
+
+                      <h3 className="mt-2 text-sm font-semibold text-slate-900">{title}</h3>
+                      <p className="mt-1.5 line-clamp-3 text-xs leading-relaxed text-slate-600 whitespace-pre-line">
+                        {content}
+                      </p>
+
+                      {keywords.length > 0 && (
+                        <div className="mt-3 flex flex-wrap gap-1">
+                          {keywords.slice(0, 4).map((kw, i) => (
+                            <span key={i} className="inline-flex items-center gap-0.5 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
+                              <Tag className="h-2.5 w-2.5 text-slate-400" />
+                              {String(kw)}
+                            </span>
+                          ))}
+                          {keywords.length > 4 && (
+                            <span className="text-[10px] text-slate-400">+{keywords.length - 4} more</span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3 text-[11px] text-slate-400">
+                      <span className="truncate max-w-[180px]">Src: {source}</span>
+                      <div className="flex items-center gap-2">
+                        {route && (
+                          <span className="font-mono text-[10px] text-emerald-700">{route}</span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setKbEditingId(id);
+                            setKbTitle(title);
+                            setKbCategory(category);
+                            setKbSubcategory(String(rec.subcategory || ''));
+                            setKbContent(content);
+                            setKbKeywords(keywords.join(', '));
+                            setKbAltQuestions(Array.isArray(rec.alternativeQuestions) ? rec.alternativeQuestions.join(', ') : '');
+                            setKbRoute(route);
+                            setKbActionLabel(String(rec.actionLabel || 'Learn More'));
+                            setShowKnowledgeModal(true);
+                          }}
+                          className="font-semibold text-slate-700 hover:text-emerald-800"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (!window.confirm(`Are you sure you want to archive "${title}"?`)) return;
+                            try {
+                              await apiRequest(`/api/portal/knowledge-base/${id}`, { method: 'DELETE' });
+                              notify('Record archived.');
+                              loadSectionData();
+                            } catch (err) {
+                              setError(err instanceof Error ? err.message : 'Unable to archive record.');
+                            }
+                          }}
+                          className="text-red-500 hover:text-red-700"
+                          title="Archive Record"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+          </div>
+
+          {/* Add / Edit Knowledge Modal */}
+          {showKnowledgeModal && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+              <div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-xl bg-white p-6 shadow-xl">
+                <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                  <h3 className="font-serif text-base font-semibold text-slate-900">
+                    {kbEditingId ? 'Edit Knowledge Record' : 'Add New School Knowledge Record'}
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => setShowKnowledgeModal(false)}
+                    className="text-slate-400 hover:text-slate-600"
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (!kbTitle.trim() || !kbContent.trim() || !kbCategory) {
+                      setError('Please fill in title, content, and category.');
+                      return;
+                    }
+                    try {
+                      const id = kbEditingId || `rec-custom-${Date.now()}`;
+                      await apiRequest('/api/portal/knowledge-base', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          id,
+                          title: kbTitle.trim(),
+                          category: kbCategory,
+                          subcategory: kbSubcategory.trim() || undefined,
+                          content: kbContent.trim(),
+                          keywords: kbKeywords
+                            .split(',')
+                            .map((k) => k.trim())
+                            .filter(Boolean),
+                          alternativeQuestions: kbAltQuestions
+                            .split(',')
+                            .map((q) => q.trim())
+                            .filter(Boolean),
+                          route: kbRoute.trim() || undefined,
+                          actionLabel: kbActionLabel.trim() || undefined,
+                        }),
+                      });
+                      notify(kbEditingId ? 'Knowledge record updated.' : 'New knowledge record published.');
+                      setShowKnowledgeModal(false);
+                      loadSectionData();
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : 'Failed to save knowledge record.');
+                    }
+                  }}
+                  className="mt-4 space-y-4 text-xs"
+                >
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="block font-semibold text-slate-700">Knowledge Category (A–T)</label>
+                      <select
+                        value={kbCategory}
+                        onChange={(e) => setKbCategory(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-300 p-2"
+                      >
+                        {Object.entries(knowledgeCategories).map(([key, label]) => (
+                          <option key={key} value={key}>
+                            {label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700">Subcategory (Optional)</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. Science Subjects, Fee Payments"
+                        value={kbSubcategory}
+                        onChange={(e) => setKbSubcategory(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-300 p-2"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700">Record Title</label>
+                    <input
+                      type="text"
+                      placeholder="e.g. Science Laboratory Practical Timetable"
+                      value={kbTitle}
+                      onChange={(e) => setKbTitle(e.target.value)}
+                      className="mt-1 w-full rounded-lg border border-slate-300 p-2 font-medium"
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700">Verified Content</label>
+                    <textarea
+                      rows={5}
+                      placeholder="Enter verified, authoritative school facts. SKU AI will cite and ground answers in this text."
+                      value={kbContent}
+                      onChange={(e) => setKbContent(e.target.value)}
+                      className="mt-1 w-full rounded-lg border border-slate-300 p-2 leading-relaxed"
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700">
+                      Search Keywords (comma-separated)
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="e.g. physics, chemistry, biology, practicals, lab"
+                      value={kbKeywords}
+                      onChange={(e) => setKbKeywords(e.target.value)}
+                      className="mt-1 w-full rounded-lg border border-slate-300 p-2"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700">
+                      Alternative Question Phrasings (comma-separated)
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="e.g. When are science practicals held?, Which days do we do labs?"
+                      value={kbAltQuestions}
+                      onChange={(e) => setKbAltQuestions(e.target.value)}
+                      className="mt-1 w-full rounded-lg border border-slate-300 p-2"
+                    />
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="block font-semibold text-slate-700">Related Website Route</label>
+                      <select
+                        value={kbRoute}
+                        onChange={(e) => setKbRoute(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-300 p-2"
+                      >
+                        <option value="">None</option>
+                        <option value="/about">About Us (/about)</option>
+                        <option value="/academics">Academics (/academics)</option>
+                        <option value="/contact">Contact & Admissions (/contact)</option>
+                        <option value="/gallery">Photo Gallery (/gallery)</option>
+                        <option value="/news">News & Notices (/news)</option>
+                        <option value="/portal">School Portal (/portal)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700">Action Button Label</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. Apply for Admission, View Academics"
+                        value={kbActionLabel}
+                        onChange={(e) => setKbActionLabel(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-300 p-2"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
+                    <button
+                      type="button"
+                      onClick={() => setShowKnowledgeModal(false)}
+                      className="rounded-lg border border-slate-300 px-4 py-2 font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      className="rounded-lg bg-emerald-800 px-4 py-2 font-semibold text-white hover:bg-emerald-900"
+                    >
+                      {kbEditingId ? 'Update Record' : 'Publish to SKU AI'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </DashboardLayout>

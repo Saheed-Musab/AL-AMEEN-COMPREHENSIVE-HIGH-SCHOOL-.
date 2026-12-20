@@ -229,3 +229,138 @@ export function validateGradingScales(scales: unknown): ValidatedGradingScaleRow
 
   return normalized;
 }
+
+const VALID_AUDIENCES = new Set(['public', 'student', 'teacher', 'admin', 'all']);
+const VALID_STATUSES = new Set(['verified', 'pending', 'archived', 'unavailable']);
+const VALID_CATEGORIES = new Set([
+  'A_IDENTITY',
+  'B_ADMISSIONS',
+  'C_ACADEMICS',
+  'D_CLASSES_SUBJECTS',
+  'E_EXAMINATIONS',
+  'F_STUDENT_AFFAIRS',
+  'G_PARENTS',
+  'H_STAFF',
+  'I_ADMIN_POLICIES',
+  'J_FEES',
+  'K_FACILITIES',
+  'L_EXTRACURRICULAR',
+  'M_NEWS',
+  'N_PORTAL_GUIDANCE',
+  'O_ACCOUNT_ACCESS',
+  'P_CONTACT',
+  'Q_FAQS',
+  'R_CALENDAR',
+  'S_CAREER_GUIDANCE',
+  'T_SCHOOL_SPECIFIC',
+]);
+
+export interface ValidatedKnowledgeRecordInput {
+  id: string;
+  category: string;
+  title: string;
+  content: string;
+  subcategory?: string;
+  keywords: string[];
+  alternativeQuestions: string[];
+  route?: string;
+  actionLabel?: string;
+  sourceRef?: string;
+  verificationStatus: 'verified' | 'pending' | 'archived' | 'unavailable';
+  audience: 'public' | 'student' | 'teacher' | 'admin' | 'all';
+}
+
+export function validateKnowledgeRecordPayload(raw: unknown): ValidatedKnowledgeRecordInput {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new HttpError(400, 'Invalid knowledge record payload.');
+  }
+
+  const p = raw as Record<string, unknown>;
+
+  const id = typeof p.id === 'string' ? p.id.trim() : '';
+  if (!id || id.length > 64 || !/^[a-zA-Z0-9_-]{1,64}$/.test(id)) {
+    throw new HttpError(400, 'Record ID must be 1–64 characters containing only letters, numbers, hyphens, and underscores.');
+  }
+
+  const category = typeof p.category === 'string' ? p.category.trim() : '';
+  if (!VALID_CATEGORIES.has(category)) {
+    throw new HttpError(400, 'Invalid knowledge category. Must match one of the 20 approved categories (A–T).');
+  }
+
+  const title = typeof p.title === 'string' ? stripControlChars(p.title).trim() : '';
+  if (title.length < 2 || title.length > 150) {
+    throw new HttpError(400, 'Record title must be between 2 and 150 characters.');
+  }
+
+  const content = typeof p.content === 'string' ? stripControlChars(p.content).trim() : '';
+  if (content.length < 5 || content.length > 5000) {
+    throw new HttpError(400, 'Record content must be between 5 and 5,000 characters.');
+  }
+
+  let subcategory: string | undefined;
+  if (typeof p.subcategory === 'string' && p.subcategory.trim()) {
+    subcategory = stripControlChars(p.subcategory).trim().slice(0, 80);
+  }
+
+  const keywords: string[] = [];
+  if (Array.isArray(p.keywords)) {
+    for (const kw of p.keywords.slice(0, 30)) {
+      if (typeof kw === 'string' && kw.trim()) {
+        keywords.push(stripControlChars(kw).trim().slice(0, 50));
+      }
+    }
+  }
+
+  const alternativeQuestions: string[] = [];
+  if (Array.isArray(p.alternativeQuestions)) {
+    for (const q of p.alternativeQuestions.slice(0, 20)) {
+      if (typeof q === 'string' && q.trim()) {
+        alternativeQuestions.push(stripControlChars(q).trim().slice(0, 200));
+      }
+    }
+  }
+
+  let route: string | undefined;
+  if (typeof p.route === 'string' && p.route.trim()) {
+    const trimmedRoute = p.route.trim();
+    if (!trimmedRoute.startsWith('/') || trimmedRoute.length > 80) {
+      throw new HttpError(400, 'Route must start with "/" and be under 80 characters.');
+    }
+    route = trimmedRoute;
+  }
+
+  let actionLabel: string | undefined;
+  if (typeof p.actionLabel === 'string' && p.actionLabel.trim()) {
+    actionLabel = stripControlChars(p.actionLabel).trim().slice(0, 50);
+  }
+
+  let sourceRef: string | undefined;
+  if (typeof p.sourceRef === 'string' && p.sourceRef.trim()) {
+    sourceRef = stripControlChars(p.sourceRef).trim().slice(0, 120);
+  }
+
+  const status = typeof p.verificationStatus === 'string' ? p.verificationStatus.trim() : 'verified';
+  if (!VALID_STATUSES.has(status)) {
+    throw new HttpError(400, 'Invalid verification status. Must be verified, pending, archived, or unavailable.');
+  }
+
+  const audience = typeof p.audience === 'string' ? p.audience.trim() : 'public';
+  if (!VALID_AUDIENCES.has(audience)) {
+    throw new HttpError(400, 'Invalid audience. Must be public, student, teacher, admin, or all.');
+  }
+
+  return {
+    id,
+    category,
+    title,
+    content,
+    subcategory,
+    keywords,
+    alternativeQuestions,
+    route,
+    actionLabel,
+    sourceRef,
+    verificationStatus: status as 'verified' | 'pending' | 'archived' | 'unavailable',
+    audience: audience as 'public' | 'student' | 'teacher' | 'admin' | 'all',
+  };
+}

@@ -313,13 +313,26 @@ export default function App() {
 
   if (viewMode === 'portal_auth' || (viewMode === 'dashboard' && !user)) {
     return (
-      <PortalAuth
-        initialHint={portalHint}
-        initialNotice={authNotice}
-        onBackToSite={handleReturnWebsite}
-        onAuthenticated={handleAuthenticated}
-        onBootstrapAlreadyCompleted={handleBootstrapAlreadyCompleted}
-      />
+      <>
+        <PortalAuth
+          initialHint={portalHint}
+          initialNotice={authNotice}
+          onBackToSite={handleReturnWebsite}
+          onAuthenticated={handleAuthenticated}
+          onBootstrapAlreadyCompleted={handleBootstrapAlreadyCompleted}
+        />
+        <SkuAiAssistant
+          onNavigate={(page) => {
+            handleReturnWebsite();
+            navigatePublicPage(page);
+          }}
+          onOpenAdmission={() => {
+            handleReturnWebsite();
+            setAdmissionOpen(true);
+          }}
+          onOpenPortal={() => handleOpenPortal()}
+        />
+      </>
     );
   }
 
@@ -438,7 +451,11 @@ export default function App() {
         onClose={() => setAdmissionOpen(false)}
         whatsappNumber={bootstrap.content?.contact_info?.whatsapp_number || ''}
       />
-      <SkuAiAssistant />
+      <SkuAiAssistant
+        onNavigate={navigatePublicPage}
+        onOpenAdmission={() => setAdmissionOpen(true)}
+        onOpenPortal={() => handleOpenPortal()}
+      />
     </div>
   );
 }

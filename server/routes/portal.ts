@@ -1,6 +1,8 @@
 import { Router } from 'express';
 import type { AuthenticatedRequest } from '../auth.ts';
 import { getStore, handleRouteError, requireStoreAuth, requireStoreRoles } from '../store/index.ts';
+import { schoolKnowledgeService, CATEGORY_LABELS } from '../knowledge/index.ts';
+import { validateKnowledgeRecordPayload } from '../validation.ts';
 
 export const portalRouter = Router();
 
@@ -506,6 +508,55 @@ portalRouter.put('/grading-scales', requireStoreRoles(['super_admin', 'admin']),
   try {
     await getStore().updateGradingScales(req.user!, req.body?.scales);
     res.json({ ok: true });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+// --- SKU AI KNOWLEDGE BASE MANAGEMENT ---
+portalRouter.get('/knowledge-base', requireStoreRoles(['super_admin', 'admin']), async (_req: AuthenticatedRequest, res) => {
+  try {
+    const records = schoolKnowledgeService.listRecords();
+    res.json({ records, categories: CATEGORY_LABELS });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+portalRouter.post('/knowledge-base', requireStoreRoles(['super_admin', 'admin']), async (req: AuthenticatedRequest, res) => {
+  try {
+    const validated = validateKnowledgeRecordPayload(req.body || {});
+    const record = await schoolKnowledgeService.addOrUpdateRecord(
+      validated as any,
+      req.user!
+    );
+    res.status(201).json({ ok: true, record });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+portalRouter.post('/knowledge-base/:id/restore', requireStoreRoles(['super_admin', 'admin']), async (req: AuthenticatedRequest, res) => {
+  try {
+    const restored = await schoolKnowledgeService.restoreRecord(req.params.id, req.user!);
+    if (!restored) {
+      res.status(404).json({ error: 'Knowledge record not found.' });
+      return;
+    }
+    res.json({ ok: true, message: 'Record restored to verified status.' });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+portalRouter.delete('/knowledge-base/:id', requireStoreRoles(['super_admin', 'admin']), async (req: AuthenticatedRequest, res) => {
+  try {
+    const archived = await schoolKnowledgeService.archiveRecord(req.params.id, req.user!);
+    if (!archived) {
+      res.status(404).json({ error: 'Knowledge record not found.' });
+      return;
+    }
+    res.json({ ok: true, message: 'Record archived successfully.' });
   } catch (err) {
     handleRouteError(res, err);
   }

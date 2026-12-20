@@ -2786,6 +2786,7 @@ export class SqliteStore implements SchoolStore {
       'facilities',
       'contact_info',
       'academic_settings',
+      'sku_ai_knowledge',
     ];
     if (!allowedKeys.includes(key)) {
       throw new HttpError(400, 'Invalid website content key.');
